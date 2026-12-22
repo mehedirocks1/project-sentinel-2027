@@ -1,0 +1,348 @@
+import json, threading, unittest, urllib.request
+from http.server import ThreadingHTTPServer
+import local_network_auditor as m
+
+class T(unittest.TestCase):
+    def test_private_only(self):
+        self.assertTrue(m.is_private("192.168.13.1"))
+        self.assertFalse(m.is_private("8.8.8.8"))
+        with self.assertRaises(ValueError):
+            m.discover("8.8.8.0/24")
+    def test_fingerprint_mikrotik(self):
+        kind, vendor = m.fingerprint([80,8291,8728])
+        self.assertIn("MikroTik", kind); self.assertEqual(vendor, "MikroTik")
+        kind, _ = m.fingerprint([554], mac="c8:d3:a3:00:00:01")
+        self.assertIn("CCTV", kind)
+    def test_score_and_missing(self):
+        pct, grade, missing = m.score({"firewall":"yes","vlan":"no","ups_power":"na"})
+        self.assertTrue(0 < pct < 100)
+        self.assertIn("vlan", [x["id"] for x in missing])
+        self.assertNotIn("ups_power", [x["id"] for x in missing])
+    def test_discover_loopback_progress(self):
+        seen = []
+        devs = m.discover("127.0.0.0/30", progress=lambda d,t,msg: seen.append(d))
+        self.assertIsInstance(devs, list); self.assertTrue(seen)
+    def test_ssh_allowlist_readonly(self):
+        for cmd in m.SSH_ALLOWLIST:
+            self.assertNotRegex(cmd, r"(?i)\b(set|add|remove|delete|enable|disable)\b")
+    def test_web_ui_progress_and_login_guard(self):
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), m.Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        page = urllib.request.urlopen(base + "/", timeout=5).read().decode()
+        self.assertIn("Scan network", page); self.assertIn("fill", page)
+        req = urllib.request.Request(base + "/api/login-check",
+            data=json.dumps({"ip":"8.8.8.8","username":"x","password":"y"}).encode(),
+            headers={"Content-Type":"application/json"})
+        try:
+            urllib.request.urlopen(req, timeout=5); self.fail("public IP accepted")
+        except urllib.error.HTTPError as e:
+            self.assertEqual(e.code, 400)
+        srv.shutdown()
+    def test_report_html(self):
+        rep = m.build_report([{"ip":"192.168.1.1","type":"MikroTik router/firewall",
+            "mac":"","open_ports":[8291],"risks":["x"]}], {})
+        self.assertIn("192.168.1.1", m.report_html(rep))
+
+if __name__ == "__main__":
+    unittest.main()
+
+class V2Tests(unittest.TestCase):
+    DEVS=[{"ip":"192.168.1.10","type":"Windows host/server","mac":"","open_ports":[445,3389,5985],"risks":[]},
+          {"ip":"192.168.1.11","type":"Windows host/server","mac":"","open_ports":[445,23,161],"risks":[]},
+          {"ip":"192.168.1.1","type":"MikroTik router/firewall","mac":"","open_ports":[80,443,8291],"risks":[]}]
+    def test_lateral_and_worm_high_when_flat(self):
+        lat=m.lateral_movement_risk(self.DEVS,{})
+        self.assertGreaterEqual(lat["risk_score"],50); self.assertEqual(len(lat["exposed_hosts"]),2)
+        self.assertEqual(lat["hop_pairs_upper_bound"],2)
+        worm=m.worm_propagation_risk(self.DEVS,{})
+        self.assertGreaterEqual(worm["risk_score"],75); self.assertEqual(len(worm["smb_hosts"]),2)
+        good={c[0]:"yes" for c in m.CONTROLS}
+        self.assertLess(m.worm_propagation_risk([],good)["risk_score"],25)
+    def test_protocol_findings(self):
+        f=m.protocol_findings(self.DEVS,{},tls_results={"192.168.1.1":["TLSv1","TLSv1.2"]},
+                              snmp_results={"192.168.1.11":True})
+        text=" ".join(x["protocol"] for x in f)
+        self.assertIn("Telnet",text); self.assertIn("Legacy TLS",text)
+        self.assertIn("SNMP v1/v2c",text); self.assertIn("802.1X",text)
+    def test_tls_and_snmp_refuse_public(self):
+        self.assertEqual(m.check_tls_versions("8.8.8.8"),[])
+        self.assertFalse(m.snmp_v2c_probe("8.8.8.8"))
+    def test_endpoint_and_license(self):
+        ep=m.endpoint_protection_local(); self.assertIn("detected",ep); self.assertIn("note",ep)
+        self.assertEqual(m.check_license("LNA-PRO-ABCD-1234-EFGH")["edition"],"Pro")
+        self.assertEqual(m.check_license("")["edition"],"Community")
+    def test_branded_html_and_pdf(self):
+        rep=m.build_report(self.DEVS,{})
+        page=m.report_html(rep)
+        for needle in ["Infrizo IT Solutions","Lateral movement","Worm propagation",
+                       "protocol findings","Remediation roadmap"]:
+            self.assertIn(needle.lower(),page.lower())
+        pdf=m.report_pdf(rep)
+        self.assertTrue(pdf.startswith(b"%PDF-1.4")); self.assertIn(b"Infrizo",pdf)
+        self.assertIn(b"%%EOF",pdf)
+    def test_new_controls_present(self):
+        ids={c[0] for c in m.CONTROLS}
+        for needed in ["nac_8021x","smb_hardening","autorun_usb","laps_credguard",
+                       "tls_modern","snmpv3","dnssec_doh","endpoint_coverage",
+                       "host_firewall","segmentation_test"]:
+            self.assertIn(needed,ids)
+
+class V21MikroTikFallbackTests(unittest.TestCase):
+    def _audit(self, open_ports, rest=None, ssh=None):
+        return m.mikrotik_fallback_audit(
+            "192.168.13.1", "admin", "secret", open_ports=open_ports,
+            probe_fn=lambda ip, p: p in open_ports,
+            rest_fn=rest or (lambda ip,u,p: {"ok":False,"error":"MikroTik REST not reachable (enable www/www-ssl service or use SSH)"}),
+            ssh_fn=ssh or (lambda ip,u,p: {"ok":False,"error":"SSH check needs optional paramiko"}),
+            telnet_fn=lambda ip: "MikroTik Login:",
+            web_fn=lambda ip,s,p: {"reachable":True,"status":200,"title":"WebFig","server":"","login_page":True,"mikrotik_hint":True},
+            banner_fn=lambda ip,p: "SSH-2.0-ROSSSH")
+    def test_rest_unreachable_still_partial_audit(self):
+        r = self._audit([8291,8728,8729,22,23,80])
+        self.assertTrue(r["ok"]); self.assertTrue(r["partial"])
+        text = " ".join(r["findings"] + r["checked"] + r["needs_enabling"])
+        for needle in ["WinBox","api-ssl","plain api","Telnet","WebFig","www-ssl"]:
+            self.assertIn(needle, text)
+        self.assertTrue(any("Partial audit" in f for f in r["findings"]))
+        self.assertNotIn("secret", json.dumps(r))
+    def test_nothing_reachable_still_ok(self):
+        r = self._audit([])
+        self.assertTrue(r["ok"]); self.assertTrue(r["partial"])
+        self.assertTrue(r["needs_enabling"]); self.assertTrue(r["checked"])
+    def test_rest_success_not_partial(self):
+        r = self._audit([443,8291], rest=lambda ip,u,p: {"ok":True,"findings":["MikroTik RouterOS 7.x"]})
+        self.assertTrue(r["ok"]); self.assertFalse(r["partial"])
+        self.assertIn("RouterOS", " ".join(r["findings"]))
+    def test_public_ip_refused_but_not_fatal(self):
+        r = m.mikrotik_fallback_audit("8.8.8.8", open_ports=[8291])
+        self.assertTrue(r["ok"]); self.assertIn("Refused", " ".join(r["findings"]))
+    def test_report_includes_partial_login_check(self):
+        lc = self._audit([8291,23])
+        rep = m.build_report([], {}, extra={"login_checks":[lc]})
+        page = m.report_html(rep)
+        self.assertIn("partial audit", page); self.assertIn("Needs enabling", page)
+        self.assertIn(b"partial audit", m.report_pdf(rep))
+    def test_handler_mikrotik_loopback_never_fails(self):
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), m.Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{srv.server_address[1]}/api/login-check",
+                data=json.dumps({"ip":"127.0.0.1","type":"MikroTik router/firewall",
+                                 "username":"admin","password":"x","open_ports":[]}).encode(),
+                headers={"Content-Type":"application/json"})
+            r = json.loads(urllib.request.urlopen(req, timeout=10).read())
+            self.assertTrue(r["ok"]); self.assertTrue(r["partial"])
+            self.assertTrue(r["needs_enabling"])
+        finally:
+            srv.shutdown()
+
+class V3Tests(unittest.TestCase):
+    DEVS=[{"ip":"192.168.13.1","type":"MikroTik router/firewall","category":"firewall","open_ports":[8291,443],"risks":[]},
+          {"ip":"192.168.13.10","type":"Windows host/server","category":"endpoint","open_ports":[445],"risks":[]}]
+    def test_app_usage_injected(self):
+        r=m.app_usage_test(resolver=lambda h:"1.2.3.4",connector=lambda ip,p:42.0)
+        self.assertTrue(all(x["reachable"] for x in r["results"]))
+        self.assertEqual(r["results"][0]["quality"],"excellent")
+        self.assertIn("no packet capture",r["note"])
+        bad=m.app_usage_test(resolver=lambda h:(_ for _ in ()).throw(OSError()))
+        self.assertFalse(bad["results"][0]["reachable"])
+    def test_live_snapshot(self):
+        s=m.live_snapshot(self.DEVS,probe_fn=lambda ip,p:5.0,arp={"192.168.13.1":"aa:bb"})
+        self.assertEqual(s["online"],2); self.assertIn("Not packet capture",s["note"])
+        self.assertEqual(s["by_category"]["firewall"],1)
+    def test_missing_infra(self):
+        out={x["category"]:x for x in m.missing_infrastructure(self.DEVS,{})}
+        self.assertTrue(out["firewall"]["present"]); self.assertFalse(out["nas"]["present"])
+        self.assertIn("NOT detected",out["switch"]["finding"])
+    def test_generic_login_cctv_nas_switch(self):
+        for kind,ports in [("CCTV camera/NVR",[554,80]),("NAS storage",[5001,445]),("Managed switch / network device",[22,443])]:
+            r=m.generic_login_check("192.168.13.20",kind,"admin","secret",open_ports=ports,
+                ssh_fn=lambda ip,u,p:{"ok":True,"findings":["read-only ok"]},
+                web_fn=lambda ip,s,p:{"reachable":True,"status":200,"title":"Login","server":"","login_page":True},
+                banner_fn=lambda ip,p:"SSH-2.0-test")
+            self.assertTrue(r["ok"]); self.assertNotIn("secret",json.dumps(r))
+    def test_fingerprint_nas_switch(self):
+        self.assertIn("NAS",m.fingerprint([5001,445])[0])
+        self.assertEqual(m.device_category("Firewall appliance"),"firewall")
+    def test_report_v3_sections(self):
+        rep=m.build_report(self.DEVS,{},extra={"app_usage":m.app_usage_test(resolver=lambda h:"1.1.1.1",connector=lambda i,p:10)})
+        page=m.report_html(rep)
+        for n in ["Infrastructure present","App usage test","WhatsApp","NOT detected"]:
+            self.assertIn(n,page)
+    def test_web_live_and_app_endpoints_exist(self):
+        srv=ThreadingHTTPServer(("127.0.0.1",0),m.Handler)
+        threading.Thread(target=srv.serve_forever,daemon=True).start()
+        try:
+            base=f"http://127.0.0.1:{srv.server_address[1]}"
+            page=urllib.request.urlopen(base+"/",timeout=5).read().decode()
+            for n in ["Live network view","App usage test","auto-refresh","Dashboard"]:
+                self.assertIn(n,page)
+            req=urllib.request.Request(base+"/api/live",data=json.dumps({"devices":self.DEVS}).encode(),headers={"Content-Type":"application/json"})
+            s=json.loads(urllib.request.urlopen(req,timeout=10).read()); self.assertEqual(s["total"],2)
+        finally: srv.shutdown()
+
+class V31Tests(unittest.TestCase):
+    def test_whatsapp_endpoints_and_https_fallback(self):
+        hosts=dict(m.APP_ENDPOINTS)["WhatsApp"]
+        self.assertIn("web.whatsapp.com",hosts); self.assertIn("mmg.whatsapp.net",hosts)
+        def conn(ip,p): raise OSError("tcp filtered")
+        r=m.app_usage_test(endpoints=[("WhatsApp",hosts)],
+            resolver=lambda h:"1.2.3.4",connector=conn,https_fn=lambda h:55.0)
+        row=r["results"][0]
+        self.assertTrue(row["reachable"]); self.assertEqual(row["method"],"https-fallback")
+        self.assertEqual(row["quality"],"excellent"); self.assertTrue(r["auto_run"])
+    def test_app_any_endpoint_wins(self):
+        def res(h):
+            if h=="web.whatsapp.com": raise OSError()
+            return "1.2.3.4"
+        r=m.app_usage_test(endpoints=[("WhatsApp",["web.whatsapp.com","mmg.whatsapp.net"])],
+            resolver=res,connector=lambda i,p:30.0,https_fn=lambda h:99.0)
+        self.assertTrue(r["results"][0]["reachable"])
+        self.assertEqual(r["results"][0]["host"],"mmg.whatsapp.net")
+    def test_report_auto_runs_app_and_roadmap_partial(self):
+        rep=m.build_report([],{},extra={
+            "app_resolver":lambda h:"1.2.3.4",
+            "app_connector":lambda i,p:25.0})
+        self.assertTrue(rep["app_usage"]["auto_run"])
+        self.assertTrue(all(x["reachable"] for x in rep["app_usage"]["results"]))
+        self.assertEqual(rep["app_usage"]["results"][0]["app"],"WhatsApp")
+        rm=rep["remediation_roadmap"]
+        for k in ("7_days","30_days","90_days"): self.assertTrue(rm[k],k)
+        page=m.report_html(rep)
+        self.assertIn("Remediation roadmap",page); self.assertIn("7 days",page)
+        self.assertIn("web.whatsapp.com",page); self.assertNotIn("Not run",page)
+        pdf=m.report_pdf(rep); self.assertTrue(pdf.startswith(b"%PDF"))
+    def test_roadmap_even_when_all_yes_and_app_blocked(self):
+        answers={c[0]:"yes" for c in m.CONTROLS}
+        rep=m.build_report([],answers,extra={
+            "app_resolver":lambda h:(_ for _ in ()).throw(OSError()),
+            "app_https_fn":lambda h:(_ for _ in ()).throw(OSError())})
+        self.assertFalse(rep["app_usage"]["results"][0]["reachable"])
+        rm=rep["remediation_roadmap"]
+        for k in ("7_days","30_days","90_days"): self.assertTrue(rm[k],k)
+        self.assertIn("WhatsApp", " ".join(rm["7_days"]))
+
+class V35FlowTests(unittest.TestCase):
+    def test_whatsapp_call_vs_message(self):
+        a=m.analyze_flows(m.demo_flows())
+        pats=[s["pattern"] for s in a["whatsapp_sessions"]]
+        self.assertIn("voice/video call pattern",pats); self.assertIn("messaging pattern",pats)
+        self.assertTrue(a["per_device"]); self.assertTrue(a["per_app"])
+        self.assertIn("no contact/content",a["whatsapp_sessions"][0]["summary"])
+    def test_anomaly_beacon_dns_exfil_scan(self):
+        flows=m.demo_flows()
+        flows.append({"src":"192.168.13.60","dst":"198.51.100.7","dst_port":443,"proto":"TCP","bytes":30000000,"bytes_out":29000000,"bytes_in":1000000,"start":0,"end":300})
+        for port in range(20,40):
+            flows.append({"src":"192.168.13.70","dst":"192.168.13.10","dst_port":port,"proto":"TCP","bytes":100,"start":port,"end":port})
+        dns=["aGVsbG8td29ybGQtdGhpcy1pcy1hLWxvbmctdHVubmVs.example.com"]*6
+        types={h["type"] for h in m.analyze_flows(flows,dns_queries=dns)["anomaly_hints"]}
+        self.assertIn("beaconing-like regularity",types); self.assertIn("DNS tunneling indicators",types)
+        self.assertIn("data-exfiltration shape",types); self.assertIn("internal port-scan pattern",types)
+    def test_collect_requires_consent_and_netstat_parse(self):
+        self.assertFalse(m.collect_flows(1,"")["ok"])
+        flows=m.parse_netstat("TCP 192.168.13.45:51000 157.240.1.60:443 ESTABLISHED 1234\nUDP 192.168.13.45:50000 8.8.8.8:53 * 99")
+        self.assertEqual(len(flows),2); self.assertEqual(flows[0]["dst_port"],443)
+    def test_collect_netstat_fallback_mocked(self):
+        class R: stdout="TCP 192.168.13.45:51000 157.240.1.60:443 ESTABLISHED 1"
+        res=m.collect_flows(1,"Mehedi (owner)",runner=lambda c,t:R(),which=lambda x:"/bin/"+x if x=="netstat" else None)
+        self.assertTrue(res["ok"]); self.assertIn("netstat",res["method"]); self.assertEqual(res["analysis"]["flows"],1)
+    def test_report_includes_flow(self):
+        rep=m.build_report([],{},extra={"skip_app_test":True,"flows":m.demo_flows()})
+        page=m.report_html(rep); self.assertIn("Flow metadata",page); self.assertIn("WhatsApp voice/video call pattern",page)
+        self.assertIn(b"Flow metadata",m.report_pdf(rep))
+
+class V4DeepAccessTests(unittest.TestCase):
+    def test_mikrotik_deep_conntrack_whatsapp_per_device(self):
+        def fetch(url,user,pw,method="GET",data=None):
+            if url.endswith("/rest/system/resource"): return {"version":"7.16","board-name":"hAP","cpu-load":"5","uptime":"1d"}
+            if url.endswith("/rest/interface"): return [{"name":"ether1","running":"true"}]
+            if url.endswith("/rest/ip/dhcp-server/lease"): return [{"address":"192.168.13.45","host-name":"phone"}]
+            if url.endswith("/rest/ip/firewall/connection"): return [
+              {"src-address":"192.168.13.45:50000","dst-address":"157.240.1.60:3478","protocol":"udp","orig-bytes":"2000000","repl-bytes":"2000000","orig-packets":"5000","repl-packets":"5000"},
+              {"src-address":"192.168.13.50:51000","dst-address":"142.250.1.1:443","protocol":"tcp","orig-bytes":"100000","repl-bytes":"9000000"}]
+            if url.endswith("/rest/ip/dns/cache"): return [{"name":"mmg.whatsapp.net","address":"157.240.1.60"}]
+            if url.endswith("/rest/tool/torch"): return [{"src-address":"192.168.13.45","dst-address":"157.240.1.60","protocol":"udp","tx":"1000","rx":"1000"}]
+            return []
+        sec,flows,_=m.mikrotik_deep_audit("192.168.13.1","admin","secret",fetch=fetch)
+        self.assertTrue(any("DHCP leases" in x for x in sec["findings"]))
+        self.assertTrue(any("Torch" in x for x in sec["findings"]))
+        a=m.analyze_flows(flows)
+        self.assertIn("192.168.13.45",[d["name"] for d in a["per_device"]])
+        self.assertIn("192.168.13.50",[d["name"] for d in a["per_device"]])
+        self.assertTrue(a["whatsapp_sessions"])
+    def test_deep_requires_consent_and_strips_creds(self):
+        self.assertFalse(m.deep_access_audit({"targets":[]})["ok"])
+        prof={"consent_owner":"Mehedi","targets":[{"kind":"endpoint","ip":"192.168.13.45","username":"u","password":"topsecret","open_ports":[445,3389,5986]}]}
+        r=m.deep_access_audit(prof)
+        self.assertTrue(r["ok"]); self.assertNotIn("topsecret",json.dumps(r))
+        self.assertEqual(prof["targets"][0]["password"],"")
+    def test_netflow_v5_parse(self):
+        import struct,socket
+        hdr=struct.pack("!HHIIIIBBH",5,1,0,0,0,0,0,0,0)
+        rec=bytearray(48); rec[0:4]=socket.inet_aton("192.168.13.45"); rec[4:8]=socket.inet_aton("8.8.8.8")
+        struct.pack_into("!II",rec,16,10,5000); struct.pack_into("!HH",rec,32,51000,53); rec[38]=17; rec=bytes(rec)
+        flows,_=m.parse_netflow_packet(hdr+rec)
+        self.assertEqual(len(flows),1); self.assertEqual(flows[0]["dst_port"],53); self.assertEqual(flows[0]["bytes"],5000)
+    def test_netflow_v9_template_parse(self):
+        import struct,socket
+        fields=[(8,4),(12,4),(7,2),(11,2),(4,1),(1,4),(2,4)]
+        tmpl=struct.pack("!HH",256,len(fields))+b"".join(struct.pack("!HH",a,b) for a,b in fields)
+        tset=struct.pack("!HH",0,len(tmpl)+4)+tmpl
+        rec=socket.inet_aton("192.168.13.45")+socket.inet_aton("157.240.1.60")+struct.pack("!HHBI I",50000,3478,17,4000000,8000).replace(b" ",b"")
+        dset=struct.pack("!HH",256,len(rec)+4)+rec
+        hdr=struct.pack("!HHIIII",9,2,0,0,0,1)
+        flows,_=m.parse_netflow_packet(hdr+tset+dset)
+        self.assertEqual(len(flows),1); self.assertEqual(flows[0]["proto"],"UDP"); self.assertEqual(flows[0]["bytes"],4000000)
+    def test_vendor_apis_mocked(self):
+        sec,_=m.fortigate_deep_audit("192.168.13.1","a","b",fetch=lambda u,x,y,t="": {"results":[1,2]})
+        self.assertTrue(sec["checked"])
+        sec,_=m.pfsense_deep_audit("192.168.13.1","a","b",fetch=lambda u,x,y,t="": {"data":[]})
+        self.assertTrue(sec["checked"])
+        sec,flows=m.ubiquiti_deep_audit("192.168.13.2","a","b",fetch=lambda u,x,y: {"data":[{"ip":"192.168.13.45","tx_bytes":1000,"rx_bytes":2000}]})
+        self.assertTrue(flows)
+    def test_first_screen_and_report_deep(self):
+        self.assertIn("STEP 0",m.PAGE); self.assertIn("Full network access",m.PAGE)
+        deep=m.deep_access_audit({"consent_owner":"Mehedi","targets":[{"kind":"endpoint","ip":"192.168.13.45","open_ports":[5986]}]})
+        rep=m.build_report([],{},extra={"skip_app_test":True,"deep_access":deep})
+        self.assertIn("Full-access deep audit",m.report_html(rep))
+        self.assertIn(b"Full-access deep audit",m.report_pdf(rep))
+
+
+class V41RouterOSAPITests(unittest.TestCase):
+    def test_len_codec(self):
+        for n in (0,5,127,128,300,16383,16384,100000):
+            enc=m._ros_encode_len(n)
+            class S:
+                def __init__(s,d): s.d=d; s.i=0
+                def recv(s,k):
+                    r=s.d[s.i:s.i+k]; s.i+=len(r); return r
+            self.assertEqual(m._ros_decode_len(S(enc)),n)
+    def _fake(self, enabled):
+        class FakeAPI:
+            def __init__(s): s.sets=[]
+            def login(s): return True
+            def close(s): pass
+            def command(s,cmd,attrs=None):
+                if cmd=="/ip/service/set": s.sets.append(attrs); enabled.append(attrs); return []
+                data={"/system/resource/print":[{"version":"7.16","board-name":"hAP","cpu-load":"3","uptime":"1d"}],
+                 "/ip/service/print":[{"name":"www-ssl","disabled":"true",".id":"*5"},{"name":"api-ssl","disabled":"false",".id":"*6"}],
+                 "/ip/firewall/connection/print":[{"src-address":"192.168.13.41:51000","dst-address":"142.250.1.1:443","protocol":"tcp","orig-bytes":"1000","repl-bytes":"5000","orig-packets":"10","repl-packets":"12"}],
+                 "/ip/dhcp-server/lease/print":[{"address":"192.168.13.41","host-name":"phone"}],
+                 "/ip/firewall/filter/print":[{"chain":"input"}]}
+                return data.get(cmd,[])
+        return lambda ip,u,p,port: FakeAPI()
+    def test_api_audit_flows_and_no_write_without_confirm(self):
+        enabled=[]; sec,flows,data=m.mikrotik_api_audit("192.168.13.1","admin","x",enable_wwwssl=False,api_factory=self._fake(enabled))
+        self.assertTrue(flows); self.assertEqual(flows[0]["bytes"],6000); self.assertEqual(enabled,[])
+        self.assertTrue(any("www-ssl is disabled" in x for x in sec["needs_enabling"]))
+    def test_enable_wwwssl_only_when_confirmed(self):
+        enabled=[]; sec,flows,data=m.mikrotik_api_audit("192.168.13.1","admin","x",enable_wwwssl=True,api_factory=self._fake(enabled))
+        self.assertEqual(len(enabled),1); self.assertIn("=.id=*5",enabled[0])
+    def test_deep_audit_rest_fail_falls_back_to_api(self):
+        enabled=[]
+        def fetch(url,u,p,**k): raise OSError("rest off")
+        sec,flows,data=m.mikrotik_deep_audit("192.168.13.1","admin","x",fetch=fetch,api_factory=self._fake(enabled),
+            ssh_fn=lambda ip,u,p: {"ok":False,"error":"no ssh"})
+        self.assertTrue(flows); self.assertTrue(any("API-SSL" in x for x in sec["checked"]))

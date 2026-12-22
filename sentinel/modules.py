@@ -1,0 +1,33 @@
+"""28 Sentinel modules. Each: id, name, weight, checks[(key,label,severity,fix)]"""
+M=[
+("command-centre","Central Security Command Centre",5,[("dashboard","Live dashboard","medium","Enable live dashboard"),("alerts","Active alerts reviewed","high","Review alerts daily")]),
+("asset-intelligence","Advanced Network Asset Intelligence",6,[("inventory","Asset inventory complete","critical","Discover all devices"),("unknown","Unknown devices identified","high","Identify/quarantine unknown")]),
+("app-activity","Application & Internet Activity Intelligence",5,[("whatsapp","WhatsApp activity metadata","medium","Flow metadata only, no content"),("remote-access","AnyDesk/TeamViewer approved","high","Approve or block remote tools"),("vpn","Unauthorized VPN detected","high","Policy + detection")]),
+("mikrotik-auditor","MikroTik Advanced Security Auditor",6,[("routeros","RouterOS updated","critical","Update RouterOS"),("services","Management services restricted","critical","www-ssl/SSH admin IP only"),("firewall","Firewall rules reviewed","high","Review filter/NAT"),("backup","Config backup","high","Scheduled backup")]),
+("cctv","CCTV DVR NVR Security Auditor",5,[("cctv-vlan","CCTV isolated VLAN","critical","Dedicated CCTV VLAN"),("firmware","Camera firmware updated","high","Update firmware"),("cloud","Cloud access approved","high","Approve/disable cloud")]),
+("worm-ransomware","Worm Virus Ransomware Defence",6,[("edr","EDR coverage","critical","Deploy EDR"),("segmentation","Segmentation stops worm","critical","VLAN + host firewall"),("backup-isolation","Isolated backup","critical","Offline/immutable backup")]),
+("endpoint","Endpoint Security Management",6,[("av","Antivirus active+updated","critical","Fix AV"),("patch","OS patches current","high","Patch SLA"),("disk-encryption","Disk encryption","high","BitLocker/LUKS"),("usb","USB policy","medium","USB control")]),
+("vlan","VLAN & Network Segmentation",5,[("vlans","Department VLANs","high","VLAN 10-100 plan"),("guest","Guest isolation","high","Internet-only guest"),("inter-vlan","Inter-VLAN ACL","high","Least privilege ACL")]),
+("firewall","Advanced Firewall Intelligence",5,[("rules","Rules least-privilege","high","Remove excess"),("ids","IDS/IPS active","high","Enable IDS/IPS"),("logging","Firewall logging","medium","Central syslog")]),
+("wifi","Wi-Fi Security Intelligence",4,[("wpa3","WPA3/WPA2-Enterprise","high","Upgrade WPA"),("rogue-ap","Rogue AP detection","high","Wireless monitoring"),("wps","WPS disabled","medium","Disable WPS")]),
+("identity","Identity & Access Security",5,[("mfa","MFA enforced","critical","Enforce MFA"),("inactive","Inactive accounts disabled","high","Disable stale"),("privileged","Privileged accounts reviewed","high","PAM/review")]),
+("dlp","Data Loss Prevention",4,[("upload","Unusual upload monitoring","high","DLP metadata"),("usb-dlp","USB transfer control","high","Block/log USB"),("cloud-dlp","Personal cloud policy","medium","Approved cloud only")]),
+("ai-shadow-it","AI & Shadow IT Security 2027",4,[("ai-tools","Approved AI tools list","high","AI policy"),("shadow","Shadow IT detected","medium","SaaS discovery"),("extensions","Browser extensions controlled","medium","Allowlist")]),
+("server","Server & Infrastructure Security",4,[("server-patch","Server patching","critical","Patch servers"),("tls-cert","TLS cert expiry monitored","medium","Cert monitoring"),("db","Database hardening","high","DB least privilege")]),
+("ot","Industrial & OT Security",3,[("ot-separation","IT/OT separation","critical","OT VLAN/firewall"),("passive","Passive OT monitoring","high","Passive only"),("vendor","Vendor remote access controlled","high","Jump host+MFA")]),
+("siem","SIEM",4,[("log-sources","Log sources central","high","Syslog all"),("correlation","Correlation rules","medium","Use cases"),("retention","Log retention","medium","90d+ retention")]),
+("ai-analyst","AI Security Analyst",3,[("analyst","Bangla/English Q&A","low","Rule-based analyst"),("evidence","Evidence-linked answers","medium","Cite findings")]),
+("readiness","Cyber Attack Readiness Assessment",3,[("ransomware-ready","Ransomware readiness","critical","Segment+EDR+backup"),("phishing-ready","Phishing readiness","high","Training+MFA"),("ddos-ready","DDoS readiness","medium","Upstream protection")]),
+("incident-response","Automated Incident Response",3,[("ir-plan","IR plan tested","high","Tabletop"),("modes","Response modes defined","medium","Monitor to Emergency"),("quarantine","Quarantine procedure","high","Approval workflow")]),
+("backup-dr","Backup & Disaster Recovery Auditor",5,[("restore-test","Restore tested","critical","Test restore"),("immutable","Immutable/offline backup","critical","3-2-1-1-0"),("rto-rpo","RTO/RPO defined","medium","Define objectives")]),
+("protocol-compliance","Security Protocol Compliance",4,[("tls","TLS 1.2/1.3 only","high","Disable legacy TLS"),("snmpv3","SNMPv3","medium","Migrate SNMP"),("spf-dkim-dmarc","SPF DKIM DMARC","high","Email auth"),("8021x","802.1X/NAC","medium","NAC rollout")]),
+("compliance","International Security Compliance",3,[("nist","NIST CSF mapping","medium","Map controls"),("iso","ISO 27001 gap","medium","Gap assessment"),("cis","CIS Controls","medium","CIS IG1")]),
+("defence-edition","Military & Critical Infrastructure Features",2,[("offline","Offline/air-gapped mode","medium","Offline operation"),("tamper-log","Tamper-evident logs","high","Hash-chained logs"),("sbom","SBOM","low","Generate SBOM")]),
+("architecture","Software Architecture",2,[("collectors","Collectors deployed","medium","Router+sensor+agent+API"),("rbac","RBAC","high","Role-based access")]),
+("tech-stack","Recommended Technology Stack",1,[("stack","Stack documented","low","FastAPI/React/Postgres roadmap")]),
+("scoring","Security Scoring System",2,[("weighted","Weighted score","low","100-point model"),("coverage","Audit coverage shown","medium","Never assume unverified safe")]),
+("reports","Final Security Audit Report",3,[("exec-report","Executive report","medium","PDF/HTML"),("tech-report","Technical report","medium","Evidence"),("remediation","Remediation plan","high","7/30/90 plan")]),
+("roadmap","Development Roadmap",1,[("phases","5-phase roadmap","low","Phase plan")]),
+]
+assert len(M)==28, len(M)
+MODULES=[{"id":i,"name":n,"weight":w,"checks":[{"key":k,"label":l,"severity":s,"fix":f} for k,l,s,f in c]} for i,n,w,c in M]

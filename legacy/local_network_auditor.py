@@ -1,0 +1,2197 @@
+#!/usr/bin/env python3
+"""Local Network Auditor v4.1.0 — authorized defensive LAN audit.
+
+Discovers devices on your OWN private subnet, fingerprints routers /
+firewalls / MikroTik by open ports and safe banners, optionally logs in
+with credentials you type in the web UI (memory only, never stored or
+logged) for READ-ONLY checks, shows live scan progress, and asks a
+questionnaire for things that cannot be scanned (UPS, physical security,
+backup policy...). CISA-aligned scoring. Python standard library only.
+
+Safety: private/loopback targets only, --authorized required, no
+exploitation, no credential guessing, no config changes.
+"""
+import argparse, base64, hashlib, struct, concurrent.futures, csv, html, ipaddress, json, math, os, shutil, statistics
+import re, socket, ssl, subprocess, sys, threading, time, urllib.request
+import urllib.error
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+VERSION = "4.1.0"
+PORTS = {21:"FTP",22:"SSH",23:"Telnet",53:"DNS",80:"HTTP",161:"SNMP",
+ 443:"HTTPS",445:"SMB",554:"RTSP/CCTV",1723:"PPTP",3306:"MySQL",
+ 3389:"RDP",5060:"SIP",5900:"VNC",7547:"TR-069",8000:"HTTP-alt",
+ 8080:"HTTP-alt",8291:"WinBox/MikroTik",8443:"HTTPS-alt",
+ 8728:"MikroTik API",8729:"MikroTik API-SSL",9100:"Printer",135:"MS-RPC",139:"NetBIOS",389:"LDAP",636:"LDAPS",5985:"WinRM-HTTP",5986:"WinRM-HTTPS",69:"TFTP",111:"RPCbind",2049:"NFS",
+ 27017:"MongoDB",6379:"Redis",5432:"PostgreSQL",5000:"NAS/DSM",5001:"NAS/DSM-HTTPS",9000:"NAS/mgmt",10000:"Webmin",16161:"SNMP-trap"}
+RISKY = {21:"FTP sends credentials in clear text",23:"Telnet is clear text — disable",
+ 161:"SNMP may expose device data (check community string)",
+ 445:"SMB exposed on LAN — patch + restrict",3389:"RDP exposed — put behind VPN+MFA",
+ 5900:"VNC exposed — restrict",7547:"TR-069 CPE management exposed",
+ 3306:"Database port reachable",5432:"Database port reachable",
+ 6379:"Redis reachable — must require auth",27017:"MongoDB reachable — must require auth",
+ 8291:"WinBox management reachable — restrict to admin VLAN",135:"MS-RPC reachable — lateral-movement surface, restrict",139:"NetBIOS reachable — legacy, disable if unused",389:"LDAP clear-text — use LDAPS",5985:"WinRM HTTP reachable — restrict to admin hosts, prefer HTTPS",69:"TFTP clear-text — disable or restrict",2049:"NFS reachable — restrict exports by host",
+ 8728:"MikroTik API (plain) reachable — prefer API-SSL / restrict source"}
+# Small OUI hint table (first 3 MAC bytes, lowercase, no separators)
+OUI = {"4c5e0c":"MikroTik","d4ca6d":"MikroTik","6c3b6b":"MikroTik",
+ "e48d8c":"MikroTik","b869f4":"MikroTik","dc2c6e":"MikroTik",
+ "00156d":"Ubiquiti","24a43c":"Ubiquiti","f09fc2":"Ubiquiti",
+ "001b17":"Palo Alto","000c29":"VMware","005056":"VMware",
+ "001a2b":"Cisco","000142":"Cisco","f866f2":"Cisco",
+ "0023ae":"Fortinet","00090f":"Fortinet","906cac":"Fortinet",
+ "001c7f":"TP-Link","50c7bf":"TP-Link","a42bb0":"TP-Link",
+ "001d0f":"D-Link","1cbdb9":"D-Link","c8d3a3":"Hikvision",
+ "bcad28":"Hikvision","001f54":"Dahua","a0bd1d":"Dahua"}
+CONTROLS = [  # id, title, weight, fix, cisa-ref, scannable?
+ ("asset_inventory","Asset inventory of all devices",3,"Keep a live inventory; unknown device = investigate","CPG 1.A",False),
+ ("firewall","Dedicated firewall (not only ISP router)",5,"Deploy a managed firewall with default-deny inbound","CPG 2",True),
+ ("vlan","VLAN segmentation (users/servers/IoT/guest)",5,"Segment IoT, CCTV, guests and servers into separate VLANs","CPG 2",True),
+ ("guest_wifi","Guest Wi-Fi isolated from LAN",3,"Enable client/AP isolation for guests","CPG 2",False),
+ ("mfa","MFA on admin, email and remote access",5,"Enforce MFA everywhere, admins first","CPG 2",True),
+ ("default_pw","Default passwords changed on all devices",5,"Change defaults on router, switches, CCTV, printers","CPG 2",True),
+ ("least_priv","Least-privilege admin accounts",3,"Separate daily and admin accounts","CPG 2",False),
+ ("patching","Patching within 14 days, KEV first",5,"Patch internet-facing and CISA KEV items first","CPG 1",True),
+ ("vuln_scan","Regular vulnerability scanning",3,"Scan monthly and after changes","CPG 1",False),
+ ("edr","EDR/antivirus on all endpoints",4,"Deploy EDR with tamper protection","CPG 3",False),
+ ("backup","3-2-1 backups with tested restore",5,"Offline/immutable copy + quarterly restore test","CPG 4",False),
+ ("logging","Central logging / SIEM",4,"Send firewall + server logs to one place, review weekly","CPG 3",True),
+ ("encryption","Encryption in transit and at rest",3,"HTTPS/TLS everywhere, disk encryption on laptops","CPG 2",True),
+ ("email_auth","SPF/DKIM/DMARC on your domain",3,"Publish SPF, DKIM and DMARC p=quarantine/reject","CPG 2",False),
+ ("protective_dns","Protective DNS filtering",3,"Use DNS filtering against malware/phishing domains","CPG 2",True),
+ ("wifi","Wi-Fi WPA3 (or WPA2-AES) strong passphrase",4,"Disable WPS, long unique passphrase","CPG 2",False),
+ ("remote_access","VPN+MFA remote access, no exposed RDP",5,"Close direct RDP/WinBox from internet","CPG 2",True),
+ ("ups_power","UPS for router/firewall/servers + tested runtime",3,"UPS sized for graceful shutdown, test quarterly","Resilience",False),
+ ("physical","Physical security (locked rack/room, CCTV)",3,"Lock network gear, restrict visitor access","CPG 5",False),
+ ("ir_plan","Incident response plan + contacts",3,"One-page plan: who to call, how to isolate","CPG 5",False),
+ ("training","User security awareness training",2,"Phishing/OTP training for all staff","CPG 5",False),
+ ("nac_8021x","802.1X / NAC on wired + Wi-Fi ports",4,"Deploy 802.1X (RADIUS) or MAC-auth + quarantine VLAN for unknown devices","CPG 2",False),
+ ("host_firewall","Host firewall on every endpoint (inbound default-deny)",4,"Enable Windows/macOS/Linux host firewall, block SMB/RDP/WinRM from user VLANs","CPG 2",False),
+ ("smb_hardening","SMBv1 disabled + SMB signing required",5,"Disable SMBv1 everywhere (worm vector), require SMB signing, block 445 between workstations","CPG 2 / #StopRansomware",True),
+ ("autorun_usb","Autorun/AutoPlay disabled + USB device control",3,"Disable AutoRun, block unknown USB storage, scan removable media","CPG 2",False),
+ ("laps_credguard","Unique local-admin passwords (LAPS) + Credential Guard/LSA protection",4,"LAPS or equivalent so one stolen local-admin hash cannot hop to every PC","CPG 2",False),
+ ("tls_modern","TLS 1.2+ only on web/admin services (no SSLv3/TLS1.0/1.1)",3,"Disable legacy TLS on firewall, NAS, printers and web servers","CPG 2",True),
+ ("snmpv3","SNMPv3 only (no v1/v2c community strings)",3,"Migrate monitoring to SNMPv3 authPriv, remove public/private communities","CPG 2",True),
+ ("dnssec_doh","DNSSEC validation + encrypted DNS policy (DoH/DoT controlled)",2,"Validate DNSSEC at resolver, control unmanaged DoH bypass","CPG 2",False),
+ ("endpoint_coverage","Endpoint protection coverage verified on 100% of devices",5,"EDR/AV agent healthy + tamper-protected on every PC/server, alert on offline agents","CPG 3",False),
+ ("segmentation_test","Segmentation tested (user VLAN cannot reach servers/CCTV/admin)",4,"Test from a user device: SMB/RDP/WinRM/SSH to servers and CCTV must fail","CPG 2",True),
+]
+SSH_ALLOWLIST = ["/system resource print","/system identity print",
+ "/ip firewall filter print count-only","/ip service print",
+ "/user print","/system package update print",
+ "show version","show running-config | include hostname"]
+MIKROTIK_REST = ["/rest/system/resource","/rest/system/identity",
+ "/rest/ip/service","/rest/user","/rest/ip/firewall/filter",
+ "/rest/system/package/update"]
+
+def is_private(ip):
+    try:
+        a = ipaddress.ip_address(ip)
+        return a.is_private or a.is_loopback
+    except ValueError:
+        return False
+
+def local_ip():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("192.168.1.1", 80)); return s.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+    finally:
+        s.close()
+
+def gateway_dns():
+    """Best-effort gateway/DNS: Windows ipconfig, Linux /proc + resolv.conf."""
+    gw, dns = None, []
+    if os.name == "nt":
+        try:
+            out = subprocess.run(["ipconfig","/all"], capture_output=True,
+                                 text=True, timeout=10).stdout
+            m = re.search(r"Default Gateway[ .]*: *([\d.]+)", out)
+            if m: gw = m.group(1)
+            dns = re.findall(r"DNS Servers[ .]*: *([\d.]+)", out)
+        except Exception: pass
+    else:
+        try:
+            for line in open("/proc/net/route"):
+                p = line.split()
+                if len(p) > 2 and p[1] == "00000000" and p[2] != "00000000":
+                    gw = socket.inet_ntoa(bytes.fromhex(p[2])[::-1]); break
+        except OSError: pass
+        try:
+            dns = re.findall(r"nameserver\s+([\d.]+)", open("/etc/resolv.conf").read())
+        except OSError: pass
+    return gw, dns
+
+def arp_table():
+    """MACs already known to the OS (no extra traffic)."""
+    table = {}
+    try:
+        out = subprocess.run(["arp","-a"], capture_output=True, text=True, timeout=10).stdout
+    except Exception:
+        return table
+    for ip, mac in re.findall(r"(\d+\.\d+\.\d+\.\d+)\D+([0-9a-fA-F]{2}(?:[:-][0-9a-fA-F]{2}){5})", out):
+        table[ip] = mac.lower().replace("-", ":")
+    return table
+
+def probe(ip, port, timeout=0.6):
+    try:
+        with socket.create_connection((ip, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+def banner(ip, port):
+    """Safe identification only: SSH greeting line / HTTP title."""
+    try:
+        if port == 22:
+            with socket.create_connection((ip, port), timeout=2) as s:
+                return s.recv(120).decode(errors="ignore").strip()[:100]
+        if port in (80, 8080, 8000):
+            req = urllib.request.Request(f"http://{ip}:{port}/",
+                                         headers={"User-Agent":"LocalNetworkAuditor"})
+            with urllib.request.urlopen(req, timeout=3) as r:
+                body = r.read(4096).decode(errors="ignore")
+            m = re.search(r"<title[^>]*>([^<]{1,80})", body, re.I)
+            server = r.headers.get("Server","")
+            return " ".join(x for x in [server, m.group(1).strip() if m else ""] if x)[:100]
+    except Exception:
+        return ""
+    return ""
+
+def fingerprint(open_ports, mac="", banner_text=""):
+    ports = set(open_ports); vendor = OUI.get(mac.replace(":","")[:6], "")
+    b = banner_text.lower()
+    if 8291 in ports or 8728 in ports or 8729 in ports or "mikrotik" in b or vendor == "MikroTik":
+        return "MikroTik router/firewall", "MikroTik"
+    if vendor in ("Fortinet","Palo Alto") or "fortigate" in b or "palo alto" in b:
+        return "Firewall appliance", vendor
+    if vendor == "Ubiquiti" or "ubiquiti" in b or "unifi" in b:
+        return "Ubiquiti network device", "Ubiquiti"
+    if vendor in ("Hikvision","Dahua") or 554 in ports:
+        return "CCTV camera/NVR", vendor or "CCTV"
+    if ports & {5000,5001} or (2049 in ports and 445 in ports) or "synology" in b or "qnap" in b:
+        return "NAS storage", vendor or "NAS"
+    if vendor == "Cisco" or (161 in ports and ports & {22,443} and not ports & {445,3389}):
+        return "Managed switch / network device", vendor
+    if 9100 in ports: return "Printer", vendor
+    if ports & {80,443,8080,8443} and ports & {53,7547}:
+        return "Router / gateway (likely)", vendor
+    if 445 in ports or 3389 in ports: return "Windows host/server", vendor
+    if 22 in ports: return "Linux/SSH host", vendor
+    if ports & {80,443,8080,8443}: return "Web-managed device", vendor
+    return "Unknown device", vendor
+
+def scan_host(ip, ports=None):
+    ports = ports or sorted(PORTS)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=32) as ex:
+        results = dict(zip(ports, ex.map(lambda p: probe(ip, p), ports)))
+    open_ports = [p for p, ok in results.items() if ok]
+    text = ""
+    for p in (22, 80, 8080):
+        if p in open_ports:
+            text = banner(ip, p)
+            if text: break
+    return open_ports, text
+
+def discover(cidr, progress=None, max_hosts=254):
+    """Scan a private /24-ish subnet. progress(done,total,msg) callback."""
+    net = ipaddress.ip_network(cidr, strict=False)
+    if not (net.is_private or net.is_loopback):
+        raise ValueError("Only private/loopback networks may be scanned")
+    hosts = [str(h) for h in net.hosts()][:max_hosts]
+    macs = arp_table(); devices = []; done = 0; lock = threading.Lock()
+    quick = [21,22,23,53,69,80,135,139,161,389,443,445,554,636,1723,2049,3306,3389,5900,5985,5986,6379,7547,8080,8291,8443,8728,8729,9100,5000,5001]
+    def check(ip):
+        nonlocal done
+        open_ports, text = scan_host(ip, quick)
+        with lock:
+            done += 1
+            if progress: progress(done, len(hosts), f"Scanned {ip}")
+        if not open_ports and ip not in macs:
+            return None
+        kind, vendor = fingerprint(open_ports, macs.get(ip,""), text)
+        return {"ip":ip,"mac":macs.get(ip,""),"open_ports":open_ports,
+                "services":{str(p):PORTS.get(p,"") for p in open_ports},
+                "banner":text,"type":kind,"vendor":vendor,
+                "risks":[RISKY[p] for p in open_ports if p in RISKY],
+                "login_candidate": bool(set(open_ports) & {22,80,443,8080,8291,8443,8728,8729,5000,5001}),"category":device_category(kind)}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=24) as ex:
+        for dev in ex.map(check, hosts):
+            if dev: devices.append(dev)
+    devices.sort(key=lambda d: ipaddress.ip_address(d["ip"]))
+    return devices
+
+def mikrotik_rest_check(ip, username, password):
+    """Read-only GETs on allowlisted MikroTik REST endpoints.
+    Credentials live only in this call frame; never stored/logged."""
+    findings, token = [], base64.b64encode(f"{username}:{password}".encode()).decode()
+    ctx = ssl._create_unverified_context()
+    for scheme, port in (("https",443),("http",80)):
+        try:
+            req = urllib.request.Request(f"{scheme}://{ip}:{port}/rest/system/resource",
+                headers={"Authorization":f"Basic {token}"})
+            with urllib.request.urlopen(req, timeout=5, context=ctx) as r:
+                data = json.loads(r.read().decode(errors="ignore"))
+            findings.append(f"MikroTik RouterOS {data.get('version','?')} "
+                            f"board {data.get('board-name','?')} uptime {data.get('uptime','?')}")
+            break
+        except urllib.error.HTTPError as e:
+            if e.code in (401,403):
+                return {"ok":False,"error":"Login rejected by device (check username/password)"}
+            continue
+        except Exception:
+            continue
+    else:
+        return {"ok":False,"error":"MikroTik REST not reachable (enable www/www-ssl service or use SSH)"}
+    for path in MIKROTIK_REST[1:]:
+        try:
+            req = urllib.request.Request(f"{scheme}://{ip}:{port}{path}",
+                headers={"Authorization":f"Basic {token}"})
+            with urllib.request.urlopen(req, timeout=5, context=ctx) as r:
+                data = json.loads(r.read().decode(errors="ignore"))
+            if path.endswith("/ip/service"):
+                bad = [s.get("name") for s in data if s.get("disabled") in ("false",False)
+                       and s.get("name") in ("telnet","ftp","api","www")]
+                findings.append("Risky services enabled: " + (", ".join(bad) if bad else "none of telnet/ftp/api/www"))
+            elif path.endswith("/user"):
+                findings.append(f"Admin/user accounts: {len(data)}")
+            elif path.endswith("firewall/filter"):
+                findings.append(f"Firewall filter rules: {len(data)}" +
+                                (" — WARNING: no filter rules!" if not data else ""))
+            elif path.endswith("package/update"):
+                findings.append(f"Update channel: {data.get('channel','?')}, "
+                                f"latest {data.get('latest-version','unknown')}")
+        except Exception:
+            findings.append(f"{path}: not readable with this account")
+    return {"ok":True,"findings":findings}
+
+def ssh_check(ip, username, password):
+    """Read-only allowlisted commands via paramiko IF installed."""
+    try:
+        import paramiko  # optional, not required
+    except ImportError:
+        return {"ok":False,"error":"SSH check needs optional paramiko "
+                "(pip install paramiko). MikroTik REST check works without it."}
+    findings = []
+    client = paramiko.SSHClient()
+    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    try:
+        client.connect(ip, username=username, password=password, timeout=8,
+                       look_for_keys=False, allow_agent=False)
+        for cmd in SSH_ALLOWLIST[:6]:
+            _, out, _ = client.exec_command(cmd, timeout=8)
+            text = out.read().decode(errors="ignore").strip()
+            if text: findings.append(f"$ {cmd}\n{text[:600]}")
+    except Exception as e:
+        return {"ok":False,"error":f"SSH login/check failed: {type(e).__name__}"}
+    finally:
+        client.close()
+    return {"ok":True,"findings":findings}
+
+
+# ---------------- v2.1: MikroTik REST fallback (never fail the audit) ----------------
+MIKROTIK_PROBE_PORTS = [443, 80, 8729, 8728, 8291, 22, 23, 8443, 8080]
+MIKROTIK_SERVICE_NAMES = {443:"www-ssl (HTTPS/REST)", 80:"www (HTTP/REST)",
+ 8729:"api-ssl", 8728:"api (plain)", 8291:"WinBox", 22:"SSH", 23:"Telnet",
+ 8443:"HTTPS-alt", 8080:"HTTP-alt"}
+
+def telnet_banner(ip, timeout=2):
+    """Banner only: connect, read greeting, send nothing, never log in."""
+    try:
+        with socket.create_connection((ip, 23), timeout=timeout) as sock:
+            sock.settimeout(timeout)
+            data = sock.recv(200)
+        text = "".join(c for c in data.decode(errors="ignore") if c.isprintable() or c in " \t").strip()
+        return text[:120]
+    except Exception:
+        return ""
+
+def web_login_page(ip, scheme="https", port=443, timeout=3):
+    """Detect a web login page (WebFig etc.) without sending credentials."""
+    try:
+        ctx = ssl._create_unverified_context()
+        req = urllib.request.Request(f"{scheme}://{ip}:{port}/",
+                                     headers={"User-Agent":"LocalNetworkAuditor"})
+        try:
+            resp = urllib.request.urlopen(req, timeout=timeout, context=ctx)
+            status, headers, body = resp.status, resp.headers, resp.read(8192).decode(errors="ignore")
+        except urllib.error.HTTPError as e:
+            status, headers, body = e.code, e.headers, e.read(8192).decode(errors="ignore")
+        title_m = re.search(r"<title[^>]*>([^<]{1,80})", body, re.I)
+        title = title_m.group(1).strip() if title_m else ""
+        server = headers.get("Server","") if headers else ""
+        low = (title + " " + server + " " + body[:2000]).lower()
+        is_login = any(k in low for k in ("webfig","mikrotik","login","password","routeros"))
+        return {"reachable": True, "status": status, "title": title,
+                "server": server, "login_page": bool(is_login),
+                "mikrotik_hint": any(k in low for k in ("webfig","mikrotik","routeros"))}
+    except Exception:
+        return {"reachable": False, "status": None, "title": "", "server": "",
+                "login_page": False, "mikrotik_hint": False}
+
+def mikrotik_fallback_audit(ip, username="", password="", open_ports=None,
+                            probe_fn=None, rest_fn=None, ssh_fn=None,
+                            telnet_fn=None, web_fn=None, banner_fn=None):
+    """Partial MikroTik audit that NEVER fails the whole audit.
+
+    Order: port probe -> REST www-ssl -> REST www -> api-ssl/api detection
+    -> WinBox detection -> SSH banner (+ read-only SSH if possible)
+    -> Telnet banner only -> web login-page detection.
+    Credentials are used only for REST/SSH, never for Telnet/plain API,
+    and are never stored or logged. Always returns ok=True with
+    findings + checked + needs_enabling, even if nothing is reachable.
+    """
+    probe_fn = probe_fn or probe
+    rest_fn = rest_fn or mikrotik_rest_check
+    ssh_fn = ssh_fn or ssh_check
+    telnet_fn = telnet_fn or telnet_banner
+    web_fn = web_fn or web_login_page
+    banner_fn = banner_fn or banner
+    findings, checked, needs, tried = [], [], [], []
+    result = {"ok": True, "partial": True, "ip": ip, "findings": findings,
+              "checked": checked, "needs_enabling": needs,
+              "methods_tried": tried, "open_ports": [], "services": {}}
+    if not is_private(ip):
+        findings.append("Refused: only private/loopback IPs may be audited.")
+        checked.append("Target scope (private IP only)")
+        return result
+    # 1) Which management services exist at all?
+    try:
+        if open_ports is None:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=9) as ex:
+                hits = dict(zip(MIKROTIK_PROBE_PORTS,
+                                ex.map(lambda pt: probe_fn(ip, pt), MIKROTIK_PROBE_PORTS)))
+            open_ports = [pt for pt, ok in hits.items() if ok]
+        else:
+            open_ports = [int(pt) for pt in open_ports]
+    except Exception:
+        open_ports = []
+    result["open_ports"] = sorted(open_ports)
+    result["services"] = {str(pt): MIKROTIK_SERVICE_NAMES.get(pt, PORTS.get(pt, ""))
+                          for pt in sorted(open_ports)}
+    tried.append("management port probe (" +
+                 ", ".join(str(pt) for pt in MIKROTIK_PROBE_PORTS) + ")")
+    checked.append("Management services present: " +
+                   (", ".join(f"{MIKROTIK_SERVICE_NAMES.get(pt, pt)}:{pt}"
+                              for pt in sorted(open_ports) if pt in MIKROTIK_SERVICE_NAMES)
+                    or "none reachable"))
+    # 2) REST over www-ssl, then www (only if credentials supplied)
+    rest_ok = False
+    if username and password:
+        for label, port in (("REST via www-ssl (https:443)", 443),
+                            ("REST via www (http:80)", 80)):
+            tried.append(label)
+            if port not in open_ports:
+                needs.append(f"{label}: port {port} closed — enable the "
+                             f"{'www-ssl' if port == 443 else 'www'} service in "
+                             "WinBox > IP > Services (restrict to admin IP/VLAN) "
+                             "for a full REST audit, or use SSH below.")
+                continue
+            try:
+                rest = rest_fn(ip, username, password)
+            except Exception as e:
+                rest = {"ok": False, "error": type(e).__name__}
+            if rest.get("ok"):
+                rest_ok = True
+                findings.extend(rest.get("findings", []))
+                checked.append(label + ": read-only system/service/user/firewall data")
+                break
+            err = str(rest.get("error", "not reachable"))
+            findings.append(f"{label} did not complete: {err}")
+            if "rejected" in err.lower():
+                needs.append("REST login was rejected — check the username/password "
+                             "and that the account has read access; no other "
+                             "credential was tried.")
+                break
+    else:
+        tried.append("REST via www-ssl/www (skipped: no credentials supplied)")
+        needs.append("No credentials supplied, so REST/SSH login checks were "
+                     "skipped; port/banner/web checks below still ran.")
+    # 3) API / API-SSL / WinBox detection (no login attempt on plain API)
+    tried.append("MikroTik API 8728 / API-SSL 8729 / WinBox 8291 detection")
+    if 8729 in open_ports:
+        findings.append("api-ssl (8729) is open — encrypted API available; "
+                        "restrict it to admin hosts.")
+        checked.append("API-SSL presence (8729)")
+    if 8728 in open_ports:
+        findings.append("WARNING: plain api (8728) is open — credentials/data "
+                        "can be sniffed; prefer api-ssl and restrict source IPs. "
+                        "(No login was attempted over plain API.)")
+        checked.append("Plain API exposure (8728)")
+    if 8291 in open_ports:
+        findings.append("WinBox (8291) is reachable — device is manageable via "
+                        "WinBox; restrict WinBox to an admin VLAN/IP list.")
+        checked.append("WinBox reachability (8291)")
+    if not ({8728, 8729, 8291} & set(open_ports)):
+        needs.append("WinBox/API/API-SSL not reachable from here — if this is a "
+                     "MikroTik, check IP > Services and firewall input rules "
+                     "allow your admin PC, or audit from the admin VLAN.")
+    # 4) SSH banner, then read-only SSH if credentials supplied
+    tried.append("SSH banner" + (" + read-only SSH commands" if username and password else ""))
+    if 22 in open_ports:
+        try:
+            greet = banner_fn(ip, 22)
+        except Exception:
+            greet = ""
+        findings.append("SSH (22) open" + (f": {greet}" if greet else "") +
+                        " — restrict SSH to admin hosts, key auth preferred.")
+        checked.append("SSH presence/banner (22)")
+        if username and password and not rest_ok:
+            try:
+                ssh = ssh_fn(ip, username, password)
+            except Exception as e:
+                ssh = {"ok": False, "error": type(e).__name__}
+            if ssh.get("ok"):
+                findings.extend(ssh.get("findings", []))
+                checked.append("SSH read-only commands (allowlisted print/show)")
+                result["partial"] = False
+            else:
+                findings.append("SSH login check did not complete: " +
+                                str(ssh.get("error", "unknown")))
+                needs.append("For SSH deep check: enable the ssh service "
+                             "(IP > Services), allow your admin IP, and install "
+                             "paramiko on the audit PC (pip install paramiko) "
+                             "if the error mentions it.")
+    else:
+        needs.append("SSH (22) closed — enable ssh in IP > Services (admin IPs "
+                     "only) if you want the SSH read-only deep check.")
+    # 5) Telnet banner only — never log in over Telnet
+    tried.append("Telnet banner only (no login)")
+    if 23 in open_ports:
+        try:
+            greet = telnet_fn(ip)
+        except Exception:
+            greet = ""
+        findings.append("WARNING: Telnet (23) is open — clear-text management; "
+                        "disable it." + (f" Banner: {greet}" if greet else "") +
+                        " (Banner read only; no Telnet login attempted.)")
+        checked.append("Telnet exposure/banner (23)")
+    else:
+        checked.append("Telnet (23) closed — good")
+    # 6) Web login-page detection (www-ssl, www, alt ports)
+    tried.append("web login-page detection (no credentials sent)")
+    web_seen = False
+    for scheme, port in (("https",443),("http",80),("https",8443),("http",8080)):
+        if port not in open_ports:
+            continue
+        try:
+            page = web_fn(ip, scheme, port)
+        except Exception:
+            page = {"reachable": False}
+        if page.get("reachable"):
+            web_seen = True
+            label = page.get("title") or page.get("server") or f"HTTP {page.get('status')}"
+            findings.append(f"Web management reachable at {scheme}://{ip}:{port}/ "
+                            f"({label})" +
+                            (" — login page detected" if page.get("login_page") else "") +
+                            ("; MikroTik/WebFig hint" if page.get("mikrotik_hint") else "") +
+                            ". Prefer HTTPS (www-ssl), restrict to admin VLAN.")
+            checked.append(f"Web login page ({scheme}:{port})")
+            break
+    if not web_seen:
+        needs.append("No web management page reachable — enable www-ssl "
+                     "(IP > Services, admin IPs only) if you want WebFig/REST, "
+                     "or manage via WinBox/SSH from the admin VLAN.")
+    if rest_ok:
+        result["partial"] = False
+    if result["partial"]:
+        findings.append("Partial audit: the checks above ran without REST. "
+                        "Enable www-ssl (preferred) or SSH for version, "
+                        "services, users and firewall-rule detail — see "
+                        "'needs enabling'. The rest of the network audit "
+                        "(discovery, hop/worm/protocol, questionnaire) is "
+                        "unaffected.")
+    return result
+
+
+# ---------------- v3: live view, app usage test, generic login, missing infra ----------------
+APP_ENDPOINTS = [("WhatsApp",["web.whatsapp.com","mmg.whatsapp.net","www.whatsapp.com"]),
+ ("YouTube",["www.youtube.com","i.ytimg.com"]),
+ ("Facebook",["www.facebook.com","graph.facebook.com"]),
+ ("Google",["www.google.com"]),("Microsoft 365",["www.office.com","outlook.office365.com"])]
+INFRA_EXPECTED = [("firewall","Dedicated firewall"),("router","Router/gateway"),
+ ("switch","Managed switch"),("endpoint","Endpoint protection (EDR/AV)"),
+ ("nas","NAS / backup storage"),("cctv","CCTV camera/NVR")]
+
+def device_category(kind):
+    k=(kind or "").lower()
+    if "mikrotik" in k or "firewall" in k: return "firewall"
+    if "switch" in k or "ubiquiti" in k: return "switch"
+    if "nas" in k: return "nas"
+    if "cctv" in k: return "cctv"
+    if "router" in k or "gateway" in k: return "router"
+    if "windows" in k or "linux" in k or "host" in k: return "endpoint"
+    if "printer" in k: return "printer"
+    return "other"
+
+def missing_infrastructure(devices, answers=None, endpoint_local=None):
+    present={}
+    for d in devices or []:
+        cat=d.get("category") or device_category(d.get("type",""))
+        present.setdefault(cat,[]).append(d.get("ip",""))
+    if endpoint_local and endpoint_local.get("detected"):
+        present.setdefault("endpoint",[]).append("audit-machine")
+    if _ans(answers,"edr")=="yes" or _ans(answers,"endpoint_coverage")=="yes":
+        present.setdefault("endpoint",[]).append("questionnaire")
+    if _ans(answers,"firewall")=="yes": present.setdefault("firewall",[]).append("questionnaire")
+    if _ans(answers,"backup")=="yes": present.setdefault("nas",[]).append("backup-confirmed")
+    out=[]
+    for cat,label in INFRA_EXPECTED:
+        found=present.get(cat,[])
+        out.append({"category":cat,"label":label,"present":bool(found),"evidence":found,
+          "finding":(f"{label}: detected ({', '.join(found)})" if found else
+                     f"{label}: NOT detected on this network — missing or not visible from audit PC")})
+    return out
+
+
+def _https_probe(host, timeout=4):
+    """HTTPS fallback: TLS handshake + HEAD. Any HTTP status = reachable."""
+    t=time.time()
+    ctx=ssl.create_default_context()
+    with socket.create_connection((host,443),timeout=timeout) as raw:
+        with ctx.wrap_socket(raw,server_hostname=host) as tls:
+            tls.sendall(("HEAD / HTTP/1.1\r\nHost: "+host+"\r\nConnection: close\r\n\r\n").encode())
+            data=tls.recv(256)
+    if not data.startswith(b"HTTP/"): raise OSError("no HTTP response")
+    return round((time.time()-t)*1000,1)
+
+def app_usage_test(endpoints=None, resolver=None, connector=None, timeout=4, https_fn=None):
+    """Reachability + latency to official app endpoints, auto-run in reports.
+    Per app tries each host: DNS, then TCP 443, then HTTPS HEAD fallback
+    (covers networks where plain TCP to the resolved IP is filtered but
+    HTTPS via SNI/hostname works, e.g. WhatsApp). Reachable if ANY host
+    works. Does NOT measure usage volume or read messages."""
+    resolver=resolver or (lambda h: socket.gethostbyname(h))
+    def default_connector(ip,port):
+        t=time.time()
+        with socket.create_connection((ip,port),timeout=timeout): pass
+        return round((time.time()-t)*1000,1)
+    connector=connector or default_connector
+    https_fn=https_fn or (lambda h: _https_probe(h,timeout=timeout))
+    def check_app(name,hosts):
+        if isinstance(hosts,str): hosts=[hosts]
+        details=[]; best=None
+        for host in hosts:
+            d={"host":host,"dns_ok":False,"reachable":False,"dns_ms":None,
+               "tcp_ms":None,"https_ms":None,"method":None}
+            try:
+                t=time.time(); ip=resolver(host)
+                d["dns_ms"]=round((time.time()-t)*1000,1); d["dns_ok"]=True
+                d["resolved_ip"]=ip
+                try:
+                    d["tcp_ms"]=connector(ip,443); d["reachable"]=True; d["method"]="dns+tcp"
+                except Exception as e:
+                    d["tcp_error"]=type(e).__name__
+                    d["https_ms"]=https_fn(host); d["reachable"]=True
+                    d["method"]="https-fallback"; d["tcp_ms"]=d["https_ms"]
+            except Exception as e:
+                d["error"]=type(e).__name__
+            details.append(d)
+            if d["reachable"] and (best is None or (d["tcp_ms"] or 9e9)<(best["tcp_ms"] or 9e9)):
+                best=d
+        row={"app":name,"host":(best or details[0])["host"] if details else "",
+             "hosts":hosts,"endpoints":details,
+             "dns_ok":any(d["dns_ok"] for d in details),
+             "reachable":bool(best),
+             "dns_ms":best["dns_ms"] if best else (details[0]["dns_ms"] if details else None),
+             "tcp_ms":best["tcp_ms"] if best else None,
+             "method":best["method"] if best else None,
+             "quality":"blocked/unreachable"}
+        if best:
+            ms=row["tcp_ms"]
+            row["quality"]="excellent" if ms<80 else "good" if ms<200 else "slow" if ms<500 else "very slow"
+            if best.get("resolved_ip"): row["resolved_ip"]=best["resolved_ip"]
+        else:
+            row["error"]="; ".join(f"{d['host']}:{d.get('error') or d.get('tcp_error','unreachable')}" for d in details)
+        return row
+    items=list(endpoints or APP_ENDPOINTS)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1,len(items))) as ex:
+        results=list(ex.map(lambda kv: check_app(kv[0],kv[1]), items))
+    return {"results":results,"tested_at":datetime.now(timezone.utc).isoformat(),
+      "auto_run":True,
+      "note":"Auto-run during audit: DNS + TCP 443 per official endpoint, HTTPS fallback if TCP fails. Reachable if any endpoint works. no packet capture, no usage volume, no message content."}
+
+def _tcp_latency(ip,port,timeout=1.5):
+    t=time.time()
+    try:
+        with socket.create_connection((ip,port),timeout=timeout):
+            return round((time.time()-t)*1000,1)
+    except OSError:
+        return None
+
+def live_snapshot(devices, probe_fn=None, arp=None):
+    """Live network view: re-probe known devices, ARP presence, latency hints.
+    Activity hint only — NOT Wireshark/packet capture, no traffic contents."""
+    probe_fn=probe_fn or _tcp_latency
+    arp=arp_table() if arp is None else arp
+    gw,_dns=gateway_dns(); nodes=[]; edges=[]
+    for d in devices or []:
+        ip=d.get("ip",""); ports=d.get("open_ports",[]) or [80]
+        lat=None
+        for port in ports[:4]:
+            lat=probe_fn(ip,port)
+            if lat is not None: break
+        online=lat is not None or ip in arp
+        node=dict(d); node.update({"online":online,"latency_ms":lat,
+          "in_arp":ip in arp,"category":d.get("category") or device_category(d.get("type","")),
+          "activity_hint":("responding" if lat is not None else "in ARP table only" if ip in arp else "not responding")})
+        nodes.append(node)
+        if gw and ip!=gw: edges.append({"from":gw,"to":ip})
+    cats={}
+    for n in nodes: cats[n["category"]]=cats.get(n["category"],0)+1
+    return {"generated":datetime.now(timezone.utc).isoformat(),"gateway":gw,
+      "nodes":nodes,"edges":edges,"online":sum(1 for n in nodes if n["online"]),
+      "total":len(nodes),"by_category":cats,
+      "note":"Live hints from TCP response + ARP table. Not packet capture (not Wireshark); no traffic contents are read."}
+
+def generic_login_check(ip, kind="", username="", password="", open_ports=None,
+                        ssh_fn=None, web_fn=None, banner_fn=None):
+    """Read-only login check for any detected device type. Credentials are
+    memory-only, never stored/logged. Never fails the audit."""
+    ssh_fn=ssh_fn or ssh_check; web_fn=web_fn or web_login_page; banner_fn=banner_fn or banner
+    cat=device_category(kind)
+    if not is_private(ip):
+        return {"ok":True,"partial":True,"ip":ip,"category":cat,
+                "findings":["Refused: only private/loopback IPs may be audited."],
+                "checked":["Target scope"],"needs_enabling":[]}
+    if "mikrotik" in (kind or "").lower():
+        r=mikrotik_fallback_audit(ip,username,password,open_ports=open_ports)
+        r["category"]="firewall"; return r
+    open_ports=sorted(open_ports or [])
+    findings,checked,needs=[],[],[]
+    label={"firewall":"Firewall","switch":"Managed switch","nas":"NAS",
+           "cctv":"CCTV/NVR","router":"Router/gateway","endpoint":"Endpoint/host"}.get(cat,"Device")
+    findings.append(f"{label} detected at {ip}; open ports: {', '.join(map(str,open_ports)) or 'none recorded'}")
+    for scheme,port in (("https",443),("https",8443),("https",5001),("http",80),("http",8080),("http",5000)):
+        if port in open_ports:
+            try: page=web_fn(ip,scheme,port)
+            except Exception: page={"reachable":False}
+            if page.get("reachable"):
+                findings.append(f"Web management {scheme}://{ip}:{port}/ ({page.get('title') or page.get('server') or page.get('status')})"
+                                +(" — login page detected" if page.get("login_page") else ""))
+                checked.append(f"Web management page ({scheme}:{port})")
+                if scheme=="http": findings.append("WARNING: management over clear-text HTTP — use HTTPS.")
+                break
+    if 22 in open_ports:
+        try: greet=banner_fn(ip,22)
+        except Exception: greet=""
+        findings.append("SSH open"+(f": {greet}" if greet else ""))
+        checked.append("SSH presence/banner")
+        if username and password:
+            try: r=ssh_fn(ip,username,password)
+            except Exception as e: r={"ok":False,"error":type(e).__name__}
+            if r.get("ok"):
+                findings.extend(r.get("findings",[])); checked.append("SSH read-only allowlisted commands")
+            else:
+                findings.append("SSH login check did not complete: "+str(r.get("error","unknown")))
+                needs.append("Check credentials/read-only account; install paramiko on audit PC if mentioned.")
+        else:
+            needs.append("No credentials supplied — SSH login check skipped.")
+    else:
+        needs.append("SSH closed — enable SSH (admin IPs only) for read-only deep check, or use vendor web console.")
+    if cat=="cctv" and 554 in open_ports:
+        findings.append("RTSP (554) open — ensure camera password changed, isolate CCTV VLAN, no internet exposure.")
+        checked.append("CCTV RTSP exposure")
+    if cat=="nas":
+        findings.append("Verify NAS: MFA, snapshot/immutable backup, SMB signing, no internet-exposed admin.")
+    if cat=="endpoint":
+        findings.append("Verify endpoint: EDR healthy, host firewall default-deny, LAPS unique local admin.")
+    if not username:
+        needs.append("Supply read-only credentials in the UI for a deeper check (memory only).")
+    return {"ok":True,"partial":True,"ip":ip,"category":cat,"findings":findings,
+            "checked":checked,"needs_enabling":needs}
+
+# ---------------- v2: lateral movement / worm / protocols / endpoint ----------------
+LATERAL_PORTS = {445:"SMB",3389:"RDP",5985:"WinRM-HTTP",5986:"WinRM-HTTPS",22:"SSH",135:"MS-RPC",139:"NetBIOS",5900:"VNC"}
+INSECURE_PORTS = {21:"FTP (clear-text)",23:"Telnet (clear-text)",69:"TFTP (clear-text)",80:"HTTP (clear-text)",161:"SNMP (check v1/v2c)",389:"LDAP (clear-text)",5985:"WinRM-HTTP",8728:"MikroTik API (plain)"}
+
+def _ans(answers, cid):
+    return str((answers or {}).get(cid, "no")).lower()
+
+def lateral_movement_risk(devices, answers=None):
+    """Can an attacker hop PC-to-PC? Exposure count + flat-network factors.
+    Defensive estimate only: no exploitation, no credential use."""
+    exposed = []
+    for d in devices or []:
+        hits = [LATERAL_PORTS[p] for p in d.get("open_ports", []) if p in LATERAL_PORTS]
+        if hits:
+            exposed.append({"ip": d.get("ip",""), "type": d.get("type",""), "services": hits})
+    hosts = max(len(devices or []), 1)
+    # ordered hop pairs among exposed hosts (upper-bound blast radius)
+    hop_pairs = len(exposed) * max(len(exposed) - 1, 0)
+    score = min(60, round(60 * len(exposed) / hosts)) if exposed else 0
+    factors = []
+    if exposed:
+        factors.append(f"{len(exposed)} of {len(devices or [])} devices expose hop services "
+                       f"(SMB/RDP/WinRM/SSH/MS-RPC) = up to {hop_pairs} PC-to-PC paths")
+    if _ans(answers,"vlan") != "yes":
+        score += 15; factors.append("No proven VLAN segmentation — flat network, one foothold reaches all")
+    if _ans(answers,"host_firewall") != "yes":
+        score += 10; factors.append("Host firewall not confirmed default-deny between workstations")
+    if _ans(answers,"laps_credguard") != "yes":
+        score += 10; factors.append("Unique local-admin passwords (LAPS) not confirmed — pass-the-hash hop risk")
+    if _ans(answers,"segmentation_test") != "yes":
+        score += 5; factors.append("Segmentation never tested from a user device")
+    score = min(score, 100)
+    level = "critical" if score >= 75 else "high" if score >= 50 else "medium" if score >= 25 else "low"
+    return {"risk_score": score, "level": level, "exposed_hosts": exposed,
+            "hop_pairs_upper_bound": hop_pairs, "factors": factors,
+            "fix": "Block SMB/RDP/WinRM/SSH between workstation VLANs, host-firewall default-deny, "
+                   "LAPS unique local-admin passwords, admin jump host + MFA, then re-test hops."}
+
+def worm_propagation_risk(devices, answers=None):
+    """Worm/ransomware self-spread readiness (WannaCry/NotPetya pattern)."""
+    smb_hosts = [d.get("ip","") for d in devices or [] if 445 in d.get("open_ports", [])]
+    score, factors = 0, []
+    if smb_hosts:
+        score += min(35, 10 + 5 * len(smb_hosts))
+        factors.append(f"SMB (445) open on {len(smb_hosts)} device(s): {', '.join(smb_hosts[:8])}")
+    if _ans(answers,"smb_hardening") != "yes":
+        score += 25; factors.append("SMBv1 disabled + signing not confirmed — classic worm vector")
+    if _ans(answers,"autorun_usb") != "yes":
+        score += 10; factors.append("Autorun/USB control not confirmed — removable-media spread path")
+    if _ans(answers,"patching") != "yes":
+        score += 15; factors.append("Patching SLA not confirmed — unpatched SMB/RDP services spread worms")
+    if _ans(answers,"edr") != "yes" or _ans(answers,"endpoint_coverage") != "yes":
+        score += 10; factors.append("EDR coverage not verified on 100% of endpoints")
+    if _ans(answers,"vlan") != "yes":
+        score += 5; factors.append("Flat network lets a worm reach servers, CCTV and backups")
+    score = min(score, 100)
+    level = "critical" if score >= 75 else "high" if score >= 50 else "medium" if score >= 25 else "low"
+    return {"risk_score": score, "level": level, "smb_hosts": smb_hosts, "factors": factors,
+            "fix": "Disable SMBv1, require SMB signing, block 445 workstation-to-workstation, "
+                   "disable AutoRun, patch KEV first, EDR everywhere, immutable backups."}
+
+def protocol_findings(devices, answers=None, tls_results=None, snmp_results=None):
+    findings = []
+    for d in devices or []:
+        for p in d.get("open_ports", []):
+            if p in INSECURE_PORTS:
+                findings.append({"ip": d.get("ip",""), "port": p, "protocol": INSECURE_PORTS[p],
+                                 "severity": "high" if p in (23,21,69) else "medium",
+                                 "fix": "Replace with encrypted equivalent (SSH/SFTP/HTTPS/LDAPS/SNMPv3) or restrict to admin VLAN."})
+    for ip, versions in (tls_results or {}).items():
+        legacy = [v for v in versions if v in ("TLSv1","TLSv1.1","SSLv3")]
+        if legacy:
+            findings.append({"ip": ip, "port": 443, "protocol": "Legacy TLS " + "/".join(legacy),
+                             "severity": "high", "fix": "Disable TLS below 1.2 on this service."})
+        elif versions:
+            findings.append({"ip": ip, "port": 443, "protocol": "TLS " + "/".join(versions),
+                             "severity": "low", "fix": "Modern TLS only — keep monitoring certificate expiry."})
+    for ip, ok in (snmp_results or {}).items():
+        if ok:
+            findings.append({"ip": ip, "port": 161, "protocol": "SNMP v1/v2c answered (community accepted)",
+                             "severity": "high", "fix": "Disable SNMPv1/v2c, move to SNMPv3 authPriv."})
+    checks = [("nac_8021x","802.1X/NAC"),("tls_modern","TLS 1.2+ only"),("snmpv3","SNMPv3 only"),
+              ("dnssec_doh","DNSSEC + controlled DoH/DoT"),("wifi","WPA3/WPA2-Enterprise Wi-Fi")]
+    for cid, label in checks:
+        if _ans(answers, cid) != "yes":
+            findings.append({"ip": "-", "port": "-", "protocol": label + " not confirmed",
+                             "severity": "medium", "fix": dict((c[0],c[3]) for c in CONTROLS)[cid]})
+    return findings
+
+def check_tls_versions(ip, port=443, timeout=3):
+    """Which TLS versions does a private-IP service accept? Handshake only."""
+    if not is_private(ip):
+        return []
+    supported = []
+    for name, ver in (("TLSv1", ssl.TLSVersion.TLSv1), ("TLSv1.1", ssl.TLSVersion.TLSv1_1),
+                      ("TLSv1.2", ssl.TLSVersion.TLSv1_2), ("TLSv1.3", ssl.TLSVersion.TLSv1_3)):
+        try:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
+            ctx.minimum_version = ver; ctx.maximum_version = ver
+            with socket.create_connection((ip, port), timeout=timeout) as sock:
+                with ctx.wrap_socket(sock, server_hostname=ip):
+                    supported.append(name)
+        except Exception:
+            pass
+    return supported
+
+def snmp_v2c_probe(ip, community="public", timeout=2):
+    """True if SNMP v1/v2c answers a sysDescr GET. Authorized private IPs only."""
+    if not is_private(ip):
+        return False
+    # Minimal SNMPv2c GetRequest: community + OID 1.3.6.1.2.1.1.1.0 (sysDescr)
+    comm = community.encode()
+    pdu = bytes([0x30,0x1c,0x02,0x01,0x01,0x04,len(comm)]) + comm + bytes(
+        [0xa0,0x0e,0x02,0x01,0x01,0x02,0x01,0x00,0x02,0x01,0x00,
+         0x30,0x0a,0x30,0x08,0x06,0x06,0x2b,0x06,0x01,0x02,0x01,0x01])
+    # fix outer length
+    pdu = bytes([0x30, len(pdu)-2]) + pdu[2:]
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.settimeout(timeout); s.sendto(pdu, (ip, 161))
+            data, _ = s.recvfrom(2048)
+            return len(data) > 0
+    except OSError:
+        return False
+
+def deep_protocol_scan(devices):
+    """TLS + SNMP checks on discovered private devices (authorized audit)."""
+    tls_results, snmp_results = {}, {}
+    for d in devices or []:
+        ip = d.get("ip","")
+        if not is_private(ip):
+            continue
+        for port in (443, 8443):
+            if port in d.get("open_ports", []):
+                tls_results[ip] = check_tls_versions(ip, port)
+                break
+        if 161 in d.get("open_ports", []):
+            snmp_results[ip] = snmp_v2c_probe(ip)
+    return tls_results, snmp_results
+
+def endpoint_protection_local():
+    """Best-effort AV/EDR detection on THIS machine. Evidence, not proof
+    for other endpoints — coverage still needs the questionnaire/MDM."""
+    evidence, detected = [], []
+    known = ["crowdstrike","falcon","sentinelone","sentinel agent","defender",
+             "msmpeng","clamav","clamd","osquery","wazuh","sophos","eset",
+             "kaspersky","bitdefender","trend micro","cylance","carbon black"]
+    try:
+        if os.name == "nt":
+            out = subprocess.run(["powershell","-NoProfile","-Command",
+                "Get-MpComputerStatus | Select-Object AMServiceEnabled,AntivirusEnabled,"
+                "RealTimeProtectionEnabled,AntivirusSignatureLastUpdated | Format-List"],
+                capture_output=True, text=True, timeout=20).stdout
+            if out.strip():
+                evidence.append("Windows Defender status: " + " ".join(out.split())[:300])
+                if "True" in out: detected.append("Microsoft Defender")
+            out2 = subprocess.run(["powershell","-NoProfile","-Command",
+                "Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntivirusProduct | "
+                "Select-Object -ExpandProperty displayName"],
+                capture_output=True, text=True, timeout=20).stdout
+            for line in out2.splitlines():
+                if line.strip():
+                    detected.append(line.strip()); evidence.append("SecurityCenter2: " + line.strip())
+        else:
+            out = subprocess.run(["ps","aux"], capture_output=True, text=True, timeout=10).stdout.lower()
+            for name in known:
+                if name in out:
+                    detected.append(name); evidence.append(f"process match: {name}")
+            for tool in ("clamd","osqueryd","wazuh-agentd"):
+                if subprocess.run(["which",tool], capture_output=True).returncode == 0:
+                    detected.append(tool); evidence.append(f"binary present: {tool}")
+    except Exception as e:
+        evidence.append(f"local query failed: {type(e).__name__}")
+    return {"detected": sorted(set(detected)), "evidence": evidence,
+            "note": "This machine only. Verify 100% fleet coverage via EDR console/MDM."}
+
+def check_license(key=None):
+    """Licensing placeholder for the commercial edition.
+    Community edition is free; Pro keys look like LNA-PRO-XXXX-XXXX-XXXX.
+    Format check only in v2.0 — replace with signed-key verification
+    before charging customers."""
+    key = (key or os.environ.get("LNA_LICENSE_KEY","")).strip().upper()
+    if re.fullmatch(r"LNA-PRO-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}", key):
+        return {"edition":"Pro","licensed":True,"note":"Pro license key format accepted (placeholder verification)."}
+    return {"edition":"Community","licensed":False,
+            "note":"Community edition. Pro adds branded PDF reports, scheduled audits and multi-site rollups — contact Infrizo IT Solutions."}
+
+
+def score(answers):
+    total = got = 0; missing = []
+    for cid, title, weight, fix, ref, _ in CONTROLS:
+        ans = str(answers.get(cid,"no")).lower()
+        if ans == "na": continue
+        total += weight
+        got += weight if ans == "yes" else weight/2 if ans == "partial" else 0
+        if ans != "yes": missing.append({"id":cid,"title":title,"fix":fix,"ref":ref,"status":ans})
+    pct = round(100*got/total,1) if total else 0
+    grade = "A" if pct>=90 else "B" if pct>=75 else "C" if pct>=60 else "D" if pct>=40 else "F"
+    return pct, grade, missing
+
+def remediation_roadmap(missing=None, devices=None, app_usage=None, protocol=None):
+    """Always generated, even for partial/empty audits."""
+    missing=missing or []
+    titles=[m.get("title","") for m in missing]
+    def pick(keys, fallback):
+        out=[f"{m['title']}: {m['fix']}" for m in missing
+             if any(k in (m.get("id","")+" "+m.get("title","")).lower() for k in keys)]
+        return out or fallback
+    d7=pick(["default","mfa","smb","remote","wifi"],
+        ["Disable Telnet/FTP/SMBv1, change default passwords, MFA on admin/remote access",
+         "Block SMB 445/RDP between workstations"])
+    d30=pick(["vlan","edr","endpoint","patch","snmp","tls","laps","host_firewall","backup"],
+        ["VLAN segmentation + host firewall, EDR on 100% endpoints",
+         "Patching SLA, SNMPv3/TLS 1.2+, LAPS, tested backups"])
+    d90=pick(["nac","logging","ir_plan","training","asset","vuln","segmentation"],
+        ["802.1X/NAC, central logging/SIEM, incident-response tabletop",
+         "Re-audit and track findings to closure"])
+    blocked=[r["app"] for r in (app_usage or {}).get("results",[]) if not r.get("reachable")]
+    if blocked:
+        d7=d7+[f"Investigate blocked/unreachable apps ({', '.join(blocked)}): check DNS filtering, firewall egress 443 and ISP routing"]
+    if protocol:
+        d7=d7+[f"Fix {len(protocol)} protocol finding(s) in this report (clear-text/legacy services first)"]
+    return {"7_days":d7,"30_days":d30,"90_days":d90,
+            "missing_controls_count":len(missing),
+            "note":"Generated for every report, including partial audits."}
+
+
+def build_report(devices, answers, extra=None):
+    pct, grade, missing = score(answers)
+    gw, dns = gateway_dns()
+    extra = extra or {}
+    app_usage = extra.get("app_usage")
+    if app_usage is None and not extra.get("skip_app_test"):
+        try:
+            app_usage = app_usage_test(
+                endpoints=extra.get("app_endpoints"),
+                resolver=extra.get("app_resolver"),
+                connector=extra.get("app_connector"),
+                https_fn=extra.get("app_https_fn"),
+                timeout=extra.get("app_timeout",4))
+        except Exception as e:  # never fail the report
+            app_usage = {"results":[],"tested_at":datetime.now(timezone.utc).isoformat(),
+                         "auto_run":True,"error":type(e).__name__,
+                         "note":"App usage test attempted automatically but failed; check DNS/egress and re-run."}
+    proto = protocol_findings(devices, answers,
+          extra.get("tls_results"), extra.get("snmp_results"))
+    return {"tool":"Local Network Auditor","version":VERSION,
+      "brand":"Infrizo IT Solutions","license":check_license(extra.get("license_key")),
+      "lateral_movement":lateral_movement_risk(devices, answers),
+      "worm_propagation":worm_propagation_risk(devices, answers),
+      "protocol_findings":proto,
+      "endpoint_local":extra.get("endpoint_local") or endpoint_protection_local(),
+      "login_checks":extra.get("login_checks",[]),"deep_access":extra.get("deep_access"),
+      "missing_infrastructure":missing_infrastructure(devices,answers,extra.get("endpoint_local")),
+      "app_usage":app_usage,"flow_analysis":extra.get("flow_analysis") or analyze_flows(extra.get("flows") or []),
+      "remediation_roadmap":remediation_roadmap(missing,devices,app_usage,proto),"live_view":extra.get("live_view"),
+      "generated":datetime.now(timezone.utc).isoformat(),
+      "this_host":local_ip(),"gateway":gw,"dns":dns,
+      "devices":devices,"score_percent":pct,"grade":grade,
+      "missing_controls":missing,"answers":answers,"extra":extra or {}}
+
+def report_html(rep):
+    dev_rows = "".join(
+      f"<tr><td>{html.escape(d['ip'])}</td><td>{html.escape(d['type'])}</td>"
+      f"<td>{html.escape(d.get('mac',''))}</td>"
+      f"<td>{', '.join(str(p) for p in d['open_ports'])}</td>"
+      f"<td>{html.escape('; '.join(d.get('risks',[])))}</td></tr>"
+      for d in rep["devices"]) or "<tr><td colspan=5>No devices found</td></tr>"
+    miss = "".join(f"<li><b>{html.escape(m['title'])}</b> ({m['status']}) — "
+                   f"{html.escape(m['fix'])} <i>[{html.escape(m['ref'])}]</i></li>"
+                   for m in rep["missing_controls"]) or "<li>None — all controls confirmed.</li>"
+    lat = rep.get("lateral_movement", {}); worm = rep.get("worm_propagation", {})
+    def risk_block(title, r):
+        factors = "".join(f"<li>{html.escape(f)}</li>" for f in r.get("factors", [])) or "<li>No major factors.</li>"
+        return (f"<h2>{title}: {r.get('risk_score','-')}/100 "
+                f"({html.escape(str(r.get('level','-')).upper())})</h2><ul>{factors}</ul>"
+                f"<p><b>Fix:</b> {html.escape(r.get('fix',''))}</p>")
+    proto = "".join(
+      f"<tr><td>{html.escape(str(f['ip']))}</td><td>{html.escape(str(f['port']))}</td>"
+      f"<td>{html.escape(f['protocol'])}</td><td>{html.escape(f['severity'])}</td>"
+      f"<td>{html.escape(f['fix'])}</td></tr>"
+      for f in rep.get("protocol_findings", [])) or "<tr><td colspan=5>No protocol findings.</td></tr>"
+
+    login_block = ""
+    for lc in rep.get("login_checks", []):
+        f_items = "".join(f"<li>{html.escape(str(x))}</li>" for x in lc.get("findings", []))
+        c_items = "".join(f"<li>{html.escape(str(x))}</li>" for x in lc.get("checked", []))
+        n_items = "".join(f"<li>{html.escape(str(x))}</li>" for x in lc.get("needs_enabling", []))
+        login_block += (f"<h2>Device login check {html.escape(str(lc.get('ip','')))}"
+                        f"{' (partial audit)' if lc.get('partial') else ''}</h2>"
+                        f"<p><b>Findings</b></p><ul>{f_items or '<li>None</li>'}</ul>"
+                        f"<p><b>Checked</b></p><ul>{c_items or '<li>None</li>'}</ul>"
+                        f"<p><b>Needs enabling for a deeper check</b></p>"
+                        f"<ul>{n_items or '<li>Nothing</li>'}</ul>")
+    da=rep.get("deep_access") or {}
+    deep_block=""
+    if da:
+        deep_block="<h2>Full-access deep audit (authorized, read-only)</h2>"
+        deep_block+=f"<p>Consent owner: {html.escape(str(da.get('consent_owner','')))} · Sources: {html.escape(', '.join(da.get('sources',[])))} · Credentials: memory only, never stored/logged.</p>"
+        for sec in da.get("sections",[]):
+            deep_block+=f"<h3>{html.escape(str(sec.get('title','')))}</h3><ul>"+"".join(f"<li>{html.escape(str(x))}</li>" for x in sec.get("findings",[]))+"</ul>"
+            if sec.get("needs_enabling"): deep_block+="<p><b>Needs enabling:</b></p><ul>"+"".join(f"<li>{html.escape(str(x))}</li>" for x in sec["needs_enabling"])+"</ul>"
+        fa2=da.get("flow_analysis") or {}
+        if fa2:
+            deep_block+="<h3>All-device traffic (gateway/NetFlow metadata)</h3><table><tr><th>Device</th><th>MB</th><th>kbps</th><th>Flows</th></tr>"+"".join(f"<tr><td>{html.escape(str(d['name']))}</td><td>{d['mb']}</td><td>{d['avg_kbps']}</td><td>{d['flows']}</td></tr>" for d in fa2.get("per_device",[]))+"</table>"
+            deep_block+="<ul>"+"".join(f"<li>{html.escape(x['summary'])}</li>" for x in fa2.get("whatsapp_sessions",[]))+"</ul>"
+    ep = rep.get("endpoint_local", {})
+    return f"""<!doctype html><html><head><meta charset=utf-8>
+<title>Infrizo Local Network Audit — {rep['score_percent']}% ({rep['grade']})</title>
+<style>body{{font-family:system-ui;margin:2rem;color:#0f172a;max-width:1000px}}
+header{{background:#0b1f3a;color:#fff;padding:1.2rem 1.5rem;border-radius:12px}}
+header .brand{{font-size:1.5rem;font-weight:800;letter-spacing:.02em}}
+header .sub{{color:#7dd3fc}} table{{border-collapse:collapse;width:100%}}
+td,th{{border:1px solid #cbd5e1;padding:.45rem;text-align:left}}
+.score{{font-size:2.6rem;font-weight:800}} @media print{{button{{display:none}}}}</style></head>
+<body><header><div class=brand>Infrizo IT Solutions</div>
+<div class=sub>Local Network Auditor v{rep['version']} · {html.escape(rep.get('license',{}).get('edition','Community'))} edition · info@infrizo.com</div></header>
+<h1>Local Network Audit Report</h1>
+<p class=score>{rep['score_percent']}% — Grade {rep['grade']}</p>
+<p>Generated {html.escape(rep['generated'])} · Gateway {html.escape(str(rep['gateway']))}
+· DNS {html.escape(', '.join(rep['dns']))} · Devices {len(rep['devices'])}</p>
+<p><b>Executive summary:</b> lateral-movement (PC-to-PC hop) risk
+{lat.get('risk_score','-')}/100, worm-propagation risk {worm.get('risk_score','-')}/100,
+{len(rep['missing_controls'])} CISA-aligned controls missing/partial.
+Endpoint protection on the audit machine: {html.escape(', '.join(ep.get('detected',[])) or 'none detected')}.</p>
+{risk_block("Lateral movement / hop risk", lat)}
+{risk_block("Worm propagation risk", worm)}
+<h2>Security protocol findings</h2>
+<table><tr><th>IP</th><th>Port</th><th>Protocol</th><th>Severity</th><th>Fix</th></tr>{proto}</table>
+<h2>Endpoint protection (audit machine)</h2>
+<p>Detected: {html.escape(', '.join(ep.get('detected',[])) or 'none')}<br>
+{html.escape('; '.join(ep.get('evidence',[])))}<br><i>{html.escape(ep.get('note',''))}</i></p>
+{deep_block}
+{login_block}
+<h2>Devices discovered ({len(rep['devices'])})</h2>
+<table><tr><th>IP</th><th>Type</th><th>MAC</th><th>Open ports</th><th>Risks</th></tr>{dev_rows}</table>
+<h2>What is missing (CISA-aligned)</h2><ul>{miss}</ul>
+<h2>Infrastructure present / missing</h2><ul>{''.join(f"<li>{html.escape(x['finding'])}</li>" for x in rep.get('missing_infrastructure',[]))}</ul>
+<h2>App usage test (WhatsApp/YouTube/Facebook reachability)</h2>
+<p>{html.escape((rep.get('app_usage') or {}).get('note','App test auto-run attempted; no results — check DNS/egress.'))}</p>
+<table><tr><th>App</th><th>Host</th><th>Reachable</th><th>TCP ms</th><th>Method</th><th>Quality</th></tr>
+{''.join(f"<tr><td>{html.escape(r['app'])}</td><td>{html.escape(r['host'])}</td><td>{r['reachable']}</td><td>{r['tcp_ms']}</td><td>{html.escape(str(r.get('method') or '-'))}</td><td>{html.escape(r['quality'])}</td></tr>" for r in (rep.get('app_usage') or {}).get('results',[]))}</table>
+<h2>Flow metadata &amp; app activity (header-only, no content)</h2>
+<p>{html.escape((rep.get('flow_analysis') or {}).get('privacy',''))} Flows: {(rep.get('flow_analysis') or {}).get('flows',0)}</p>
+<table><tr><th>Device</th><th>MB</th><th>Avg kbps</th><th>Flows</th></tr>
+{''.join(f"<tr><td>{html.escape(str(d['name']))}</td><td>{d['mb']}</td><td>{d['avg_kbps']}</td><td>{d['flows']}</td></tr>" for d in (rep.get('flow_analysis') or {}).get('per_device',[]))}</table>
+<table><tr><th>App</th><th>MB</th><th>Avg kbps</th><th>Flows</th></tr>
+{''.join(f"<tr><td>{html.escape(str(d['name']))}</td><td>{d['mb']}</td><td>{d['avg_kbps']}</td><td>{d['flows']}</td></tr>" for d in (rep.get('flow_analysis') or {}).get('per_app',[]))}</table>
+<ul>{''.join(f"<li>{html.escape(x['summary'])}</li>" for x in (rep.get('flow_analysis') or {}).get('whatsapp_sessions',[])) or '<li>No WhatsApp flow pattern in window.</li>'}</ul>
+<h3>Anomaly hints (metadata only)</h3><ul>{''.join(f"<li><b>{html.escape(h['type'])}</b> [{html.escape(h['severity'])}] {html.escape(h.get('evidence',''))} — {html.escape(h.get('fix',''))}</li>" for h in (rep.get('flow_analysis') or {}).get('anomaly_hints',[])) or '<li>None in window.</li>'}</ul>
+<h2>Remediation roadmap</h2>
+{''.join(f"<h3>{label}</h3><ul>"+"".join(f"<li>{html.escape(x)}</li>" for x in (rep.get('remediation_roadmap') or remediation_roadmap(rep.get('missing_controls',[]),rep.get('devices',[]),rep.get('app_usage'),rep.get('protocol_findings',[]))).get(key,[]))+"</ul>" for key,label in (("7_days","7 days"),("30_days","30 days"),("90_days","90 days")))}
+<footer><small>Authorized defensive audit only. Aligned with CISA Cybersecurity Performance Goals.
+Prepared with Infrizo IT Solutions — infrizo.com</small></footer></body></html>"""
+
+def report_pdf(rep):
+    """Branded PDF, standard library only (simple text PDF, A4)."""
+    lat = rep.get("lateral_movement", {}); worm = rep.get("worm_propagation", {})
+    lines = ["Infrizo IT Solutions", "Local Network Audit Report",
+             f"Version {rep['version']}  {rep.get('license',{}).get('edition','Community')} edition",
+             f"Generated {rep['generated']}",
+             f"Score {rep['score_percent']}%  Grade {rep['grade']}",
+             f"Gateway {rep['gateway']}  DNS {', '.join(rep['dns'])}  Devices {len(rep['devices'])}",
+             "", f"Lateral movement / hop risk: {lat.get('risk_score','-')}/100 ({lat.get('level','-')})"]
+    lines += [" - " + f for f in lat.get("factors", [])]
+    lines += ["Fix: " + lat.get("fix",""), "",
+              f"Worm propagation risk: {worm.get('risk_score','-')}/100 ({worm.get('level','-')})"]
+    lines += [" - " + f for f in worm.get("factors", [])]
+    lines += ["Fix: " + worm.get("fix",""), "", "Protocol findings:"]
+    lines += [f" - {f['ip']}:{f['port']} {f['protocol']} [{f['severity']}]"
+              for f in rep.get("protocol_findings", [])] or [" - none"]
+    for lc in rep.get("login_checks", []):
+        lines += ["", f"Device login check {lc.get('ip','')}" +
+                  (" (partial audit)" if lc.get("partial") else "")]
+        lines += [" - " + str(x) for x in lc.get("findings", [])]
+        lines += [" Checked: " + "; ".join(map(str, lc.get("checked", [])))]
+        lines += [" Needs enabling: " + "; ".join(map(str, lc.get("needs_enabling", [])))]
+    da=rep.get("deep_access") or {}
+    if da:
+        lines += ["", "Full-access deep audit (authorized, read-only):", " Sources: "+", ".join(da.get("sources",[]))]
+        for sec in da.get("sections",[]):
+            lines += [" "+str(sec.get("title",""))]+[" - "+str(x) for x in sec.get("findings",[])]
+            lines += [" Needs enabling: "+"; ".join(map(str,sec.get("needs_enabling",[])))] if sec.get("needs_enabling") else []
+        fa2=da.get("flow_analysis") or {}
+        lines += [f" - all-device {d['name']} {d['mb']} MB avg {d['avg_kbps']} kbps" for d in fa2.get("per_device",[])]
+        lines += [" - "+x["summary"] for x in fa2.get("whatsapp_sessions",[])]
+    lines += ["", "Devices:"]
+    lines += [f" - {d['ip']} {d['type']} ports {','.join(map(str,d['open_ports']))}"
+              for d in rep["devices"]] or [" - none found"]
+    lines += ["", "Missing controls (CISA-aligned):"]
+    lines += [f" - {m['title']} ({m['status']}): {m['fix']}" for m in rep["missing_controls"]] or [" - none"]
+    lines += ["", "App usage test (auto-run):"]
+    lines += [f" - {r['app']} {r['host']} reachable={r['reachable']} {r['tcp_ms']}ms {r.get('method') or ''} {r['quality']}"
+              for r in (rep.get("app_usage") or {}).get("results",[])] or [" - attempted, no results (check DNS/egress)"]
+    fa=rep.get("flow_analysis") or {}
+    lines += ["", f"Flow metadata (header-only, no content): {fa.get('flows',0)} flows"]
+    lines += [f" - device {d['name']} {d['mb']} MB avg {d['avg_kbps']} kbps" for d in fa.get("per_device",[])]
+    lines += [f" - app {d['name']} {d['mb']} MB avg {d['avg_kbps']} kbps" for d in fa.get("per_app",[])]
+    lines += [" - "+x["summary"] for x in fa.get("whatsapp_sessions",[])]
+    lines += [f" - ANOMALY {h['type']} [{h['severity']}] {h.get('evidence','')}" for h in fa.get("anomaly_hints",[])] or [" - no anomaly hints in window"]
+    rm = rep.get("remediation_roadmap") or remediation_roadmap(rep.get("missing_controls",[]))
+    lines += ["", "Remediation roadmap:"]
+    for key,label in (("7_days","7 days"),("30_days","30 days"),("90_days","90 days")):
+        lines += [f" {label}:"] + [f"  - {x}" for x in rm.get(key,[])] or [f" {label}: maintain and re-audit"]
+    lines += [
+              "Authorized defensive audit only. Infrizo IT Solutions - infrizo.com"]
+    # wrap
+    wrapped = []
+    for line in lines:
+        while len(line) > 95:
+            cut = line.rfind(" ", 0, 95) or 95
+            wrapped.append(line[:cut]); line = "  " + line[cut:].lstrip()
+        wrapped.append(line)
+    def esc(t):
+        return t.replace("\\","\\\\").replace("(","\\(").replace(")","\\)") \
+                .encode("latin-1","replace").decode("latin-1")
+    pages = [wrapped[i:i+48] for i in range(0, len(wrapped), 48)] or [[]]
+    objects = []
+    def add(obj): objects.append(obj); return len(objects)
+    font = add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    page_ids = []
+    for page in pages:
+        stream = ["BT /F1 11 Tf 48 800 Td 14 TL"]
+        for i, line in enumerate(page):
+            size = 18 if i == 0 and page is pages[0] else 11
+            stream.append(f"/F1 {size} Tf ({esc(line)}) Tj T*")
+        stream.append("ET")
+        data = "\n".join(stream).encode("latin-1","replace")
+        content = add(f"<< /Length {len(data)} >>\nstream\n".encode() + data + b"\nendstream")
+        page_ids.append((content, None))
+    pages_obj_placeholder = len(objects) + len(page_ids) + 1
+    real_page_ids = []
+    for content, _ in page_ids:
+        real_page_ids.append(add(
+            f"<< /Type /Page /Parent {pages_obj_placeholder} 0 R /MediaBox [0 0 595 842] "
+            f"/Contents {content} 0 R /Resources << /Font << /F1 {font} 0 R >> >> >>"))
+    pages_id = add("<< /Type /Pages /Kids [" +
+                   " ".join(f"{i} 0 R" for i in real_page_ids) +
+                   f"] /Count {len(real_page_ids)} >>")
+    assert pages_id == pages_obj_placeholder
+    catalog = add(f"<< /Type /Catalog /Pages {pages_id} 0 R >>")
+    out = bytearray(b"%PDF-1.4\n"); offsets = []
+    for i, obj in enumerate(objects, 1):
+        offsets.append(len(out))
+        body = obj if isinstance(obj, bytes) else obj.encode("latin-1","replace")
+        out += f"{i} 0 obj\n".encode() + body + b"\nendobj\n"
+    xref = len(out)
+    out += f"xref\n0 {len(objects)+1}\n0000000000 65535 f \n".encode()
+    for off in offsets:
+        out += f"{off:010d} 00000 n \n".encode()
+    out += (f"trailer\n<< /Size {len(objects)+1} /Root {catalog} 0 R >>\n"
+            f"startxref\n{xref}\n%%EOF\n").encode()
+    return bytes(out)
+
+
+# ---------------- Phase 1: packet metadata / flow visibility (v3.5) ----------------
+# Header-only metadata: endpoints, ports, protocol, timing, byte/packet counts.
+# Payloads are never stored, parsed for content, or written to disk.
+APP_PATTERNS = [
+ ("WhatsApp", ("whatsapp.net","whatsapp.com","wa.me")),
+ ("YouTube", ("youtube.com","googlevideo.com","ytimg.com")),
+ ("Facebook", ("facebook.com","fbcdn.net","instagram.com")),
+ ("Zoom/Meet/Teams", ("zoom.us","meet.google.com","teams.microsoft.com","skype.com")),
+ ("Microsoft 365", ("microsoft.com","office.com","outlook.com")),
+ ("Google", ("google.com","gstatic.com","googleapis.com")),
+ ("Cloud backup", ("dropbox.com","drive.google.com","onedrive.com","backblaze.com")),
+ ("Software updates", ("windowsupdate.com","apple.com","ubuntu.com","debian.org")),
+]
+def classify_app(host="", dst="", dst_port=0, proto=""):
+    h=(host or "").lower()
+    for app, pats in APP_PATTERNS:
+        if any(x in h for x in pats): return app
+    if int(dst_port or 0)==53: return "DNS"
+    if int(dst_port or 0) in (3478,5349,19302) : return "Voice/video (STUN/TURN)"
+    return "Other/unknown"
+def normalize_flow(f):
+    def num(k, d=0):
+        try: return float(f.get(k, d) or d)
+        except Exception: return d
+    host=str(f.get("host") or f.get("sni") or f.get("dns_name") or "")
+    dst=str(f.get("dst") or f.get("dst_ip") or ""); src=str(f.get("src") or f.get("src_ip") or "")
+    dport=int(num("dst_port")); proto=str(f.get("proto") or f.get("protocol") or "TCP").upper()
+    start=num("start", num("ts")); end=num("end", start+num("duration"))
+    if end<start: end=start
+    by=int(num("bytes", num("byte_count"))); pk=int(num("packets", num("packet_count")))
+    return {"src":src,"dst":dst,"src_port":int(num("src_port")),"dst_port":dport,
+      "proto":proto,"host":host,"app":f.get("app") or classify_app(host,dst,dport,proto),
+      "bytes":by,"bytes_out":int(num("bytes_out", by if is_private(src) else 0)),
+      "bytes_in":int(num("bytes_in", by if not is_private(src) else 0)),
+      "packets":pk,"start":start,"end":end,"duration":round(end-start,3),
+      "tcp_flags":str(f.get("tcp_flags") or ""),"dns_query":str(f.get("dns_query") or "")}
+def _entropy(t):
+    if not t: return 0.0
+    from collections import Counter
+    n=len(t); return -sum((c/n)*math.log2(c/n) for c in Counter(t).values())
+def analyze_flows(flows, dns_queries=None):
+    """Metadata-only analysis: bandwidth, WhatsApp pattern, anomaly hints."""
+    flows=[normalize_flow(f) for f in (flows or [])]
+    if not flows:
+        return {"flows":0,"note":"No flow metadata collected yet. Run flow-collect with owner consent, or import flows JSON/CSV.",
+          "per_device":[],"per_app":[],"whatsapp_sessions":[],"anomaly_hints":[],
+          "privacy":"Header metadata only (IP/port/proto/time/bytes). Payload/content never stored."}
+    t0=min(f["start"] for f in flows); t1=max(f["end"] for f in flows); span=max(1.0,t1-t0)
+    dev={}; app={}
+    for f in flows:
+        for key,store in ((f["src"] or "unknown",dev),(f["app"],app)):
+            d=store.setdefault(key,{"name":key,"bytes":0,"bytes_out":0,"bytes_in":0,"packets":0,"flows":0})
+            d["bytes"]+=f["bytes"]; d["bytes_out"]+=f["bytes_out"]; d["bytes_in"]+=f["bytes_in"]
+            d["packets"]+=f["packets"]; d["flows"]+=1
+    def finish(store):
+        out=sorted(store.values(),key=lambda x:-x["bytes"])
+        for d in out:
+            d["mb"]=round(d["bytes"]/1e6,3); d["avg_kbps"]=round(d["bytes"]*8/span/1000,1)
+        return out
+    # WhatsApp sessions: group by src, gap >120s splits
+    wa=sorted([f for f in flows if f["app"]=="WhatsApp"],key=lambda x:x["start"])
+    sessions=[]; cur=None
+    for f in wa:
+        if cur is None or f["src"]!=cur["src"] or f["start"]-cur["end"]>120:
+            if cur: sessions.append(cur)
+            cur={"src":f["src"],"start":f["start"],"end":f["end"],"bytes":0,"packets":0,"udp_bytes":0,"flows":0}
+        cur["end"]=max(cur["end"],f["end"]); cur["bytes"]+=f["bytes"]; cur["packets"]+=f["packets"]; cur["flows"]+=1
+        if f["proto"]=="UDP": cur["udp_bytes"]+=f["bytes"]
+    if cur: sessions.append(cur)
+    for s_ in sessions:
+        dur=max(1.0,s_["end"]-s_["start"]); kbps=s_["bytes"]*8/dur/1000
+        udp_ratio=s_["udp_bytes"]/s_["bytes"] if s_["bytes"] else 0
+        # Call: sustained UDP media, steady-ish bitrate, >=20s. Message: small bursts.
+        if dur>=20 and udp_ratio>=0.5 and 20<=kbps<=3000:
+            kind="voice/video call pattern"
+        elif s_["bytes"]<500000 or dur<20:
+            kind="messaging pattern"
+        else:
+            kind="media/unknown WhatsApp activity"
+        s_.update(duration_s=round(dur,1),mb=round(s_["bytes"]/1e6,3),avg_kbps=round(kbps,1),
+          udp_ratio=round(udp_ratio,2),pattern=kind,
+          summary=f"WhatsApp {kind} from {s_['src'] or 'unknown'}, {round(dur)}s, ~{round(s_['bytes']/1e6,2)} MB (metadata only, no contact/content)")
+    hints=[]
+    # Beaconing: same src->dst:port, >=5, regular intervals
+    from collections import defaultdict
+    groups=defaultdict(list)
+    for f in flows: groups[(f["src"],f["dst"],f["dst_port"])].append(f["start"])
+    for (src,dst,port),ts in groups.items():
+        ts=sorted(ts)
+        if len(ts)>=5:
+            gaps=[b-a for a,b in zip(ts,ts[1:]) if b>a]
+            if len(gaps)>=4 and statistics.mean(gaps)>0:
+                cv=statistics.pstdev(gaps)/statistics.mean(gaps)
+                if cv<0.15:
+                    hints.append({"type":"beaconing-like regularity","severity":"medium","src":src,"dst":dst,"port":port,
+                      "evidence":f"{len(ts)} flows every ~{round(statistics.mean(gaps),1)}s (CV {round(cv,2)})",
+                      "fix":"Identify the process/device; regular C2-like beaconing vs legitimate keep-alive/update check."})
+    # DNS tunneling indicators
+    queries=list(dns_queries or [])+[f["dns_query"] for f in flows if f["dns_query"]]
+    long_q=[q for q in queries if len(q)>=50 or _entropy(q.split('.')[0])>=4.0]
+    dns_flows=[f for f in flows if f["dst_port"]==53]
+    if len(long_q)>=5 or (len(queries)>=50 and len(long_q)/max(1,len(queries))>0.2):
+        hints.append({"type":"DNS tunneling indicators","severity":"high","evidence":f"{len(long_q)}/{len(queries)} long/high-entropy DNS names",
+          "fix":"Force DNS through protective resolver, block direct outbound 53/DoH bypass, investigate source device."})
+    elif len(dns_flows)>=200:
+        hints.append({"type":"high DNS volume","severity":"medium","evidence":f"{len(dns_flows)} DNS flows in window",
+          "fix":"Check for tunneling/DGA/misconfigured app; enforce protective DNS."})
+    # Exfil shape: large sustained upload to rare dst
+    dst_counts=defaultdict(int)
+    for f in flows: dst_counts[f["dst"]]+=1
+    for f in flows:
+        if f["bytes_out"]>=20_000_000 and dst_counts[f["dst"]]<=3 and f["bytes_out"]>5*max(1,f["bytes_in"]):
+            hints.append({"type":"data-exfiltration shape","severity":"high","src":f["src"],"dst":f["dst"],
+              "evidence":f"{round(f['bytes_out']/1e6,1)} MB upload vs {round(f['bytes_in']/1e6,1)} MB download to rare destination",
+              "fix":"Verify backup/cloud-sync legitimacy; if unknown, isolate device and investigate."})
+    # Internal port-scan pattern
+    scan=defaultdict(set)
+    for f in flows:
+        if is_private(f["src"]) and is_private(f["dst"]): scan[(f["src"],f["dst"])].add(f["dst_port"])
+    for (src,dst),ports in scan.items():
+        if len(ports)>=15:
+            hints.append({"type":"internal port-scan pattern","severity":"medium","src":src,"dst":dst,
+              "evidence":f"{len(ports)} distinct ports probed inside LAN",
+              "fix":"Confirm authorized scanner; otherwise isolate source and check for malware/lateral movement."})
+    return {"flows":len(flows),"window_s":round(span,1),"per_device":finish(dev),"per_app":finish(app),
+      "whatsapp_sessions":sessions,"anomaly_hints":hints,"top_flows":sorted(flows,key=lambda x:-x["bytes"])[:20],
+      "privacy":"Header metadata only (IP/port/proto/time/bytes). Payload/content never stored, no contact/message/call content."}
+def parse_netstat(text):
+    flows=[]
+    for line in (text or "").splitlines():
+        m=re.search(r'\b(TCP|UDP)\b\s+(\S+)\s+(\S+)\s*(\S+)?',line,re.I)
+        if not m: continue
+        def split_ep(ep):
+            ep=ep.strip('[]')
+            if ep.count(':')>=1:
+                host,port=ep.rsplit(':',1)
+                return host.strip('[]'), int(port) if port.isdigit() else 0
+            return ep,0
+        src,sp=split_ep(m.group(2)); dst,dp=split_ep(m.group(3))
+        if dst in ('0.0.0.0','*','::') or dp==0: continue
+        flows.append({"src":src,"dst":dst,"src_port":sp,"dst_port":dp,"proto":m.group(1).upper(),
+          "bytes":0,"packets":1,"start":time.time(),"end":time.time()})
+    return flows
+def collect_flows(duration=10, consent_owner="", runner=None, which=None):
+    """Consent-gated header-only collection. tshark > scapy > netstat fallback."""
+    if not consent_owner:
+        return {"ok":False,"error":"consent required: name the network owner who authorized flow metadata collection",
+                "flows":[],"analysis":analyze_flows([])}
+    duration=max(1,min(int(duration or 10),300)); which=which or shutil.which
+    run=runner or (lambda cmd,timeout: subprocess.run(cmd,capture_output=True,text=True,timeout=timeout))
+    # tshark: fields only, snaplen small, no payload fields requested
+    if which("tshark"):
+        try:
+            cmd=["tshark","-a",f"duration:{duration}","-s","128","-T","fields","-E","separator=,",
+              "-e","frame.time_epoch","-e","ip.src","-e","ip.dst","-e","_ws.col.Protocol",
+              "-e","tcp.srcport","-e","tcp.dstport","-e","udp.srcport","-e","udp.dstport",
+              "-e","frame.len","-e","tls.handshake.extensions_server_name","-e","dns.qry.name"]
+            r=run(cmd,duration+15); flows=[]
+            for line in (r.stdout or "").splitlines():
+                c=line.split(',')
+                if len(c)<9: continue
+                proto="UDP" if c[6] or c[7] else "TCP"
+                flows.append({"start":float(c[0] or 0),"end":float(c[0] or 0),"src":c[1],"dst":c[2],
+                  "proto":proto,"src_port":int(c[4] or c[6] or 0),"dst_port":int(c[5] or c[7] or 0),
+                  "bytes":int(c[8] or 0),"packets":1,"host":c[9] if len(c)>9 else "",
+                  "dns_query":c[10] if len(c)>10 else ""})
+            return {"ok":True,"method":"tshark header-fields only (snaplen 128, payload discarded)",
+                    "consent_owner":consent_owner,"duration_s":duration,"flows":flows,"analysis":analyze_flows(flows)}
+        except Exception as e:
+            pass  # fall through to netstat
+    # scapy optional, header only
+    try:
+        from scapy.all import sniff, IP, TCP, UDP  # type: ignore
+        flows=[]
+        def cb(pkt):
+            if IP in pkt:
+                proto="TCP" if TCP in pkt else "UDP" if UDP in pkt else "IP"
+                sp=pkt[TCP].sport if TCP in pkt else pkt[UDP].sport if UDP in pkt else 0
+                dp=pkt[TCP].dport if TCP in pkt else pkt[UDP].dport if UDP in pkt else 0
+                flows.append({"src":pkt[IP].src,"dst":pkt[IP].dst,"src_port":sp,"dst_port":dp,
+                  "proto":proto,"bytes":len(pkt),"packets":1,"start":float(pkt.time),"end":float(pkt.time)})
+                # payload intentionally not accessed/stored
+        sniff(timeout=duration,prn=cb,store=False)
+        return {"ok":True,"method":"scapy header-only (payload not accessed)","consent_owner":consent_owner,
+                "duration_s":duration,"flows":flows,"analysis":analyze_flows(flows)}
+    except Exception:
+        pass
+    # Windows/Linux fallback: connection snapshots (no bytes -> estimate note)
+    cmds=[["netstat","-ano"],["ss","-tunap"],["netstat","-tunap"],["netstat","-tun"]]
+    seen={}
+    end=time.time()+duration
+    while True:
+        for cmd in cmds:
+            if which(cmd[0]):
+                try:
+                    r=run(cmd,10)
+                    for f in parse_netstat(r.stdout or ""):
+                        k=(f["src"],f["dst"],f["src_port"],f["dst_port"],f["proto"])
+                        if k in seen: seen[k]["end"]=time.time(); seen[k]["packets"]+=1
+                        else: seen[k]=f
+                    break
+                except Exception: continue
+        if time.time()>=end: break
+        time.sleep(min(2,max(0,end-time.time())))
+    flows=list(seen.values())
+    return {"ok":True,"method":"netstat/ss connection snapshots (stdlib fallback; byte counts unavailable, duration/presence only — install tshark for byte-accurate flows)",
+            "consent_owner":consent_owner,"duration_s":duration,"flows":flows,"analysis":analyze_flows(flows)}
+def load_flows(path):
+    text=open(path).read()
+    if path.lower().endswith(".csv"):
+        return list(csv.DictReader(text.splitlines()))
+    data=json.loads(text)
+    return data.get("flows",data) if isinstance(data,dict) else data
+def demo_flows():
+    now=time.time(); flows=[]
+    # WhatsApp messaging bursts + a call, YouTube, beacon, exfil shape (synthetic)
+    for i in range(6):
+        flows.append({"src":"192.168.13.45","dst":"157.240.1.60","dst_port":443,"proto":"TCP","host":"web.whatsapp.com","bytes":8000,"bytes_out":3000,"bytes_in":5000,"packets":12,"start":now+i*45,"end":now+i*45+2})
+    for i in range(30):
+        flows.append({"src":"192.168.13.45","dst":"157.240.1.61","dst_port":3478,"proto":"UDP","host":"mmg.whatsapp.net","bytes":90000,"bytes_out":45000,"bytes_in":45000,"packets":300,"start":now+600+i*10,"end":now+610+i*10})
+    flows.append({"src":"192.168.13.50","dst":"142.250.1.1","dst_port":443,"proto":"TCP","host":"www.youtube.com","bytes":45000000,"bytes_out":1000000,"bytes_in":44000000,"packets":30000,"start":now,"end":now+600})
+    for i in range(8):
+        flows.append({"src":"192.168.13.99","dst":"203.0.113.9","dst_port":8443,"proto":"TCP","host":"unknown.example","bytes":1200,"bytes_out":600,"bytes_in":600,"packets":4,"start":now+i*60,"end":now+i*60+1})
+    return flows
+
+
+# ---------------- v4.0: full-access deep audit (authorized, read-only) ----------------
+# First screen asks for full network access. Every credential is used once
+# in memory for allowlisted READ-ONLY calls, never stored/logged, never
+# written to report/JSON. Metadata only: no payload/message/call content.
+MIKROTIK_DEEP_REST = ["/rest/system/resource","/rest/system/identity",
+ "/rest/interface","/rest/ip/address","/rest/ip/dhcp-server/lease",
+ "/rest/ip/arp","/rest/ip/firewall/filter","/rest/ip/firewall/nat",
+ "/rest/ip/firewall/connection","/rest/queue/simple","/rest/ip/route",
+ "/rest/ip/dns","/rest/ip/dns/cache","/rest/ip/service","/rest/user",
+ "/rest/system/package/update","/rest/tool/netwatch"]
+def _basic(user,pw): return base64.b64encode(f"{user}:{pw}".encode()).decode()
+def _http_json(url,user="",pw="",token="",method="GET",data=None,timeout=6,opener=None,headers=None):
+    h={"User-Agent":"LocalNetworkAuditor/4.0","Accept":"application/json"}
+    if token: h["Authorization"]="Bearer "+token
+    elif user: h["Authorization"]="Basic "+_basic(user,pw)
+    if headers: h.update(headers)
+    body=json.dumps(data).encode() if data is not None else None
+    if body: h["Content-Type"]="application/json"
+    req=urllib.request.Request(url,data=body,headers=h,method=method)
+    ctx=ssl._create_unverified_context()
+    open_fn=opener or (lambda r: urllib.request.urlopen(r,timeout=timeout,context=ctx))
+    with open_fn(req) as r:
+        raw=r.read(4_000_000).decode(errors="ignore")
+        return json.loads(raw) if raw.strip() else {}
+def _rows(x):
+    if isinstance(x,list): return x
+    if isinstance(x,dict):
+        for k in ("data","results","items","leases","connections"):
+            if isinstance(x.get(k),list): return x[k]
+        return [x]
+    return []
+def _num(v):
+    try: return int(float(str(v).replace(",","")))
+    except Exception: return 0
+def mikrotik_conntrack_flows(conns,dns_cache=None,leases=None,now=None):
+    """Connection-tracking rows -> per-device flows. Bytes from orig/repl
+    counters when RouterOS provides them; host from DNS cache if present."""
+    now=now or time.time(); dns_map={}
+    for r in _rows(dns_cache or []):
+        name=r.get("name") or r.get("host") or ""
+        for ip in str(r.get("address") or r.get("data") or "").split(","):
+            if name and ip.strip(): dns_map[ip.strip()]=name
+    flows=[]
+    for c in _rows(conns):
+        src=str(c.get("src-address") or c.get("src") or "").split(":")[0]
+        dst=str(c.get("dst-address") or c.get("dst") or "").split(":")[0]
+        def port_of(v):
+            v=str(v or ""); return int(v.rsplit(":",1)[1]) if ":" in v and v.rsplit(":",1)[1].isdigit() else 0
+        sport=_num(c.get("src-port")) or port_of(c.get("src-address"))
+        dport=_num(c.get("dst-port")) or port_of(c.get("dst-address"))
+        proto=str(c.get("protocol") or "tcp").upper()
+        bout=_num(c.get("orig-bytes") or c.get("bytes-out") or c.get("tx-bytes"))
+        bin_=_num(c.get("repl-bytes") or c.get("bytes-in") or c.get("rx-bytes"))
+        total=_num(c.get("bytes")) or bout+bin_
+        # WhatsApp media often UDP 3478/STUN to Meta; host evidence wins.
+        host=dns_map.get(dst,"")
+        app=classify_app(host,dst,dport,proto)
+        if app=="Other/unknown" and proto=="UDP" and dport in (3478,5349):
+            app="Voice/video (STUN/TURN)"
+        flows.append({"src":src,"dst":dst,"src_port":sport,"dst_port":dport,
+          "proto":proto,"host":host,"app":app,"bytes":total,"bytes_out":bout,
+          "bytes_in":bin_,"packets":_num(c.get("orig-packets"))+_num(c.get("repl-packets")),
+          "start":now-60,"end":now})
+    return flows
+
+# ---- v4.1: RouterOS API (8728/8729) when REST www/www-ssl is off ----
+def _ros_encode_len(n):
+    if n < 0x80: return bytes([n])
+    if n < 0x4000: return (n | 0x8000).to_bytes(2,"big")
+    if n < 0x200000: return (n | 0xC00000).to_bytes(3,"big")
+    if n < 0x10000000: return (n | 0xE0000000).to_bytes(4,"big")
+    return b"\xf0" + n.to_bytes(4,"big")
+def _ros_decode_len(sock):
+    b = sock.recv(1)
+    if not b: raise ConnectionError("RouterOS API closed")
+    c = b[0]
+    if c < 0x80: return c
+    if c < 0xC0: return ((c & 0x3F) << 8) + sock.recv(1)[0]
+    if c < 0xE0:
+        d = sock.recv(2); return ((c & 0x1F) << 16) + int.from_bytes(d,"big")
+    if c < 0xF0:
+        d = sock.recv(3); return ((c & 0x0F) << 24) + int.from_bytes(d,"big")
+    return int.from_bytes(sock.recv(4),"big")
+def _ros_send(sock, words):
+    for w in words:
+        data = w.encode() if isinstance(w,str) else w
+        sock.sendall(_ros_encode_len(len(data)) + data)
+    sock.sendall(b"\x00")
+def _ros_recv(sock):
+    words=[]
+    while True:
+        n=_ros_decode_len(sock)
+        if n==0: return words
+        data=b""
+        while len(data)<n:
+            chunk=sock.recv(n-len(data))
+            if not chunk: raise ConnectionError("RouterOS API closed mid-word")
+            data+=chunk
+        words.append(data.decode(errors="ignore"))
+def _ros_rows(sentences):
+    rows=[]
+    for words in sentences:
+        if words and words[0]=="!re":
+            row={}
+            for w in words[1:]:
+                if w.startswith("=") and "=" in w[1:]:
+                    k,v=w[1:].split("=",1); row[k]=v
+            rows.append(row)
+    return rows
+class RouterOSAPI:
+    """Minimal RouterOS API client. Read-only allowlist enforced in caller;
+    single optional write: enable www-ssl when user ticked confirm box."""
+    def __init__(self, ip, username, password, port=8729, timeout=8, sock=None):
+        self.ip=ip; self.username=username; self._pw=password; self.port=port
+        if sock is not None: self.sock=sock
+        else:
+            raw=socket.create_connection((ip,port),timeout=timeout)
+            if port==8729:
+                ctx=ssl._create_unverified_context()
+                self.sock=ctx.wrap_socket(raw,server_hostname=ip)
+            else: self.sock=raw
+            self.sock.settimeout(timeout)
+    def _talk(self, words):
+        _ros_send(self.sock, words); out=[]
+        while True:
+            words_in=_ros_recv(self.sock); out.append(words_in)
+            if words_in and words_in[0] in ("!done","!trap","!fatal"): return out
+    def login(self):
+        # RouterOS >=6.43 plain login; older challenge-response fallback.
+        r=self._talk(["/login", f"=name={self.username}", f"=password={self._pw}"])
+        done=[w for w in r if w and w[0]=="!done"]
+        if done:
+            ret=next((w[5:] for w in done[0] if w.startswith("=ret=")),"")
+            if ret:  # pre-6.43 challenge
+                chal=bytes.fromhex(ret)
+                digest=hashlib.md5(b"\x00"+self._pw.encode()+chal).hexdigest()
+                r=self._talk(["/login", f"=name={self.username}", f"=response=00{digest}"])
+                if any(w and w[0]=="!done" for w in r): return True
+                raise PermissionError("RouterOS API login rejected")
+            return True
+        raise PermissionError("RouterOS API login rejected")
+    def command(self, cmd, attrs=None):
+        return _ros_rows(self._talk([cmd]+(attrs or [])))
+    def close(self):
+        try: self._talk(["/quit"])
+        except Exception: pass
+        try: self.sock.close()
+        except Exception: pass
+
+ROS_READONLY = {"/system/resource/print","/ip/service/print","/ip/firewall/connection/print",
+ "/ip/dhcp-server/lease/print","/ip/arp/print","/ip/firewall/filter/print",
+ "/ip/firewall/nat/print","/queue/simple/print","/interface/print","/user/print",
+ "/ip/dns/cache/print","/system/package/update/print"}
+def mikrotik_api_audit(ip, username, password, enable_wwwssl=False, api_factory=None):
+    """REST-independent MikroTik audit via API-SSL 8729 then API 8728.
+    Returns (section, flows, data). Never raises."""
+    sec={"title":f"MikroTik API audit {ip}","findings":[],"needs_enabling":[],"checked":[]}
+    flows=[]; data={}
+    if not is_private(ip):
+        sec["findings"].append("Refused: private/loopback IPs only."); return sec,flows,data
+    api=None; last=""
+    for port in (8729,8728):
+        try:
+            api=(api_factory(ip,username,password,port) if api_factory
+                 else RouterOSAPI(ip,username,password,port=port))
+            api.login(); sec["checked"].append(f"RouterOS API {'API-SSL 8729' if port==8729 else 'API 8728 (plain — prefer API-SSL, restrict source)'} authenticated")
+            if port==8728: sec["findings"].append("WARNING: plain API 8728 used — enable api-ssl, disable/restrict plain api")
+            break
+        except Exception as e:
+            last=type(e).__name__; api=None; continue
+    if api is None:
+        sec["findings"].append(f"RouterOS API 8729/8728 not completed ({last})")
+        sec["needs_enabling"].append("In WinBox > IP > Services enable api-ssl (8729, admin IP only) or SSH; WinBox 8291 alone cannot be scripted.")
+        return sec,flows,data
+    try:
+        def cmd(c):
+            assert c in ROS_READONLY, c
+            try: return api.command(c)
+            except Exception: return []
+        res=(cmd("/system/resource/print") or [{}])[0]
+        if res: sec["findings"].append(f"RouterOS {res.get('version','?')} board {res.get('board-name','?')} CPU {res.get('cpu-load','?')}% uptime {res.get('uptime','?')}")
+        services=cmd("/ip/service/print"); leases=cmd("/ip/dhcp-server/lease/print")
+        arp=cmd("/ip/arp/print"); conns=cmd("/ip/firewall/connection/print")
+        filt=cmd("/ip/firewall/filter/print"); nat=cmd("/ip/firewall/nat/print")
+        queues=cmd("/queue/simple/print"); ifaces=cmd("/interface/print"); users=cmd("/user/print")
+        dns=cmd("/ip/dns/cache/print")
+        sec["findings"] += [f"Interfaces: {len(ifaces)}; DHCP leases/devices: {len(leases)}; ARP: {len(arp)}",
+          f"Firewall filter rules: {len(filt)}"+(" — WARNING none" if not filt else "")+f"; NAT: {len(nat)}; queues: {len(queues)}; users: {len(users)}; live connections: {len(conns)}"]
+        bad=[x.get("name") for x in services if str(x.get("disabled")).lower()=="false" and x.get("name") in ("telnet","ftp","api","www")]
+        sec["findings"].append("Risky services enabled: "+(", ".join(bad) if bad else "none of telnet/ftp/api/www"))
+        flows=mikrotik_conntrack_flows(conns,dns,leases)
+        if flows: sec["checked"].append(f"API connection tracking converted to {len(flows)} all-device flows (metadata only)")
+        data={"leases":leases,"arp":arp}
+        # Optional single write, only with explicit UI checkbox confirmation.
+        wwwssl=next((x for x in services if x.get("name")=="www-ssl"),None)
+        if wwwssl and str(wwwssl.get("disabled")).lower()=="true":
+            if enable_wwwssl:
+                try:
+                    api.command("/ip/service/set",[f"=.id={wwwssl.get('.id','')}", "=disabled=no"])
+                    sec["findings"].append("www-ssl ENABLED via API at your confirmed request — re-run audit for REST deep check. Restrict it to admin IP in IP > Services.")
+                    sec["checked"].append("www-ssl enabled via API (user-confirmed)")
+                except Exception as e:
+                    sec["needs_enabling"].append(f"Could not enable www-ssl via API ({type(e).__name__}); enable manually WinBox > IP > Services.")
+            else:
+                sec["needs_enabling"].append("www-ssl is disabled (that is why REST failed). Tick 'Enable www-ssl via API' and re-run, or enable manually WinBox > IP > Services (admin IP only). API audit above already covers conntrack/DHCP/firewall.")
+    finally:
+        try: api.close()
+        except Exception: pass
+    return sec,flows,data
+def webfig_probe(ip, timeout=3):
+    """WebFig session surface detection (no credential use)."""
+    for scheme,port in (("https",443),("http",80)):
+        try:
+            req=urllib.request.Request(f"{scheme}://{ip}:{port}/webfig/",headers={"User-Agent":"LocalNetworkAuditor"})
+            with urllib.request.urlopen(req,timeout=timeout,context=ssl._create_unverified_context()) as r:
+                body=r.read(4096).decode(errors="ignore").lower()
+                return {"reachable":True,"url":f"{scheme}://{ip}:{port}/webfig/","mikrotik_hint":"mikrotik" in body or "webfig" in body}
+        except Exception: continue
+    return {"reachable":False}
+
+def mikrotik_deep_audit(ip,username="",password="",fetch=None,torch=True,enable_wwwssl=False,api_factory=None,ssh_fn=None):
+    """Full read-only MikroTik audit: REST deep + conntrack/DHCP/ARP/
+    firewall/queue + Torch attempt. Never fails; partial with guidance."""
+    sec={"title":f"MikroTik full-access audit {ip}","findings":[],"needs_enabling":[],"checked":[]}
+    flows=[]; data={}
+    if not is_private(ip):
+        sec["findings"].append("Refused: private/loopback IPs only."); return sec,flows,data
+    if not username or not password:
+        sec["needs_enabling"].append("Give MikroTik read-only admin credentials on first screen for Torch/conntrack/DHCP/firewall deep audit.")
+        return sec,flows,data
+    base=None
+    for scheme,port in (("https",443),("http",80)):
+        try:
+            probe_data=(fetch(f"{scheme}://{ip}:{port}/rest/system/resource",username,password)
+                        if fetch else _http_json(f"{scheme}://{ip}:{port}/rest/system/resource",username,password))
+            data["/rest/system/resource"]=probe_data; base=f"{scheme}://{ip}:{port}"; break
+        except Exception as e:
+            sec["findings"].append(f"REST {scheme}:{port} not completed ({type(e).__name__})")
+    if not base:
+        # v4.1: REST off != audit off. RouterOS API, then SSH, WinBox/WebFig detection.
+        api_sec,api_flows,api_data=mikrotik_api_audit(ip,username,password,enable_wwwssl=enable_wwwssl,api_factory=api_factory)
+        sec["findings"]+=api_sec["findings"]; sec["checked"]+=api_sec["checked"]
+        sec["needs_enabling"]+=api_sec["needs_enabling"]; flows+=api_flows; data.update(api_data)
+        if not flows:
+            r=(ssh_fn or ssh_check)(ip,username,password)
+            if r.get("ok"):
+                sec["findings"]+=r.get("findings",[]); sec["checked"].append("SSH read-only allowlisted commands")
+            else:
+                sec["needs_enabling"].append("SSH fallback: "+str(r.get("error","failed")))
+        ports=[p for p in (8291,8728,8729,22) if probe(ip,p,timeout=1.5)]
+        if 8291 in ports: sec["checked"].append("WinBox 8291 reachable (detection only; WinBox protocol is not scriptable)")
+        wf=webfig_probe(ip)
+        if wf.get("reachable"): sec["checked"].append("WebFig session page reachable: "+wf["url"])
+        if not flows:
+            sec["needs_enabling"].append("For all-device traffic without REST/API: enable Traffic Flow (IP > Traffic Flow) to this PC NetFlow port 2055.")
+        return sec,flows,data
+    sec["checked"].append("MikroTik REST authenticated (read-only allowlist)")
+    for path in MIKROTIK_DEEP_REST[1:]:
+        try:
+            data[path]=fetch(base+path,username,password) if fetch else _http_json(base+path,username,password)
+        except Exception:
+            sec["needs_enabling"].append(f"{path} not readable with this account (read policy needed)")
+    res=data.get("/rest/system/resource",{})
+    if isinstance(res,dict) and res:
+        sec["findings"].append(f"RouterOS {res.get('version','?')} board {res.get('board-name','?')} CPU {res.get('cpu-load','?')}% uptime {res.get('uptime','?')} free-memory {res.get('free-memory','?')}")
+    leases=_rows(data.get("/rest/ip/dhcp-server/lease",[]))
+    arp=_rows(data.get("/rest/ip/arp",[])); ifaces=_rows(data.get("/rest/interface",[]))
+    filt=_rows(data.get("/rest/ip/firewall/filter",[])); nat=_rows(data.get("/rest/ip/firewall/nat",[]))
+    queues=_rows(data.get("/rest/queue/simple",[])); conns=_rows(data.get("/rest/ip/firewall/connection",[]))
+    users=_rows(data.get("/rest/user",[])); services=_rows(data.get("/rest/ip/service",[]))
+    sec["findings"] += [f"Interfaces: {len(ifaces)} ({sum(1 for i in ifaces if str(i.get('running')).lower()=='true')} running)",
+      f"DHCP leases/devices known: {len(leases)}; ARP entries: {len(arp)}",
+      f"Firewall filter rules: {len(filt)}"+(" — WARNING none" if not filt else "")+f"; NAT rules: {len(nat)}",
+      f"Queues: {len(queues)}; users: {len(users)}; live connections: {len(conns)}"]
+    for q in queues[:10]:
+        sec["findings"].append(f"Queue {q.get('name','?')} target {q.get('target','?')} bytes {q.get('bytes','?')} rate {q.get('rate','?')}")
+    bad=[s.get("name") for s in services if str(s.get("disabled")).lower()=="false" and s.get("name") in ("telnet","ftp","api","www")]
+    sec["findings"].append("Risky services enabled: "+(", ".join(bad) if bad else "none of telnet/ftp/api/www"))
+    flows=mikrotik_conntrack_flows(conns,data.get("/rest/ip/dns/cache",[]),leases)
+    if flows:
+        sec["checked"].append(f"Connection tracking converted to {len(flows)} all-device flows (metadata only)")
+    # Torch: read-only traffic snapshot attempt (interface required by RouterOS)
+    if torch and ifaces:
+        iface=next((i.get("name") for i in ifaces if i.get("name") and str(i.get("running")).lower()=="true"),"")
+        if iface:
+            try:
+                payload={"interface":iface,"duration":"3s"}
+                t=fetch(base+"/rest/tool/torch",username,password,method="POST",data=payload) if fetch else _http_json(base+"/rest/tool/torch",username,password,method="POST",data=payload,timeout=10)
+                rows=_rows(t)
+                sec["findings"].append(f"Torch snapshot on {iface}: {len(rows)} traffic rows (metadata only)")
+                sec["checked"].append("MikroTik Torch traffic snapshot")
+                for r in rows[:50]:
+                    src=str(r.get("src-address") or "").split(":")[0]; dst=str(r.get("dst-address") or "").split(":")[0]
+                    if src and dst:
+                        flows.append({"src":src,"dst":dst,"dst_port":0,"proto":str(r.get("protocol") or "TCP").upper(),
+                          "bytes":_num(r.get("tx"))+_num(r.get("rx")),"bytes_out":_num(r.get("tx")),"bytes_in":_num(r.get("rx")),
+                          "packets":0,"start":time.time()-3,"end":time.time(),"host":""})
+            except Exception:
+                sec["needs_enabling"].append("Torch via REST not available on this RouterOS/account; conntrack + NetFlow collector still give all-device traffic. Enable Traffic Flow for continuous flows.")
+    return sec,flows,{"leases":leases,"arp":arp}
+# ---- NetFlow v5 / v9 / IPFIX collector (metadata only) ----
+def parse_netflow_packet(data,templates=None,now=None):
+    now=now or time.time(); templates=templates if templates is not None else {}
+    flows=[]
+    if len(data)>=24 and struct.unpack("!H",data[:2])[0]==5:
+        count=struct.unpack("!H",data[2:4])[0]; off=24
+        for _ in range(count):
+            if off+48>len(data): break
+            src=socket.inet_ntoa(data[off:off+4]); dst=socket.inet_ntoa(data[off+4:off+8])
+            pkts,byts=struct.unpack("!II",data[off+16:off+24])
+            sport,dport=struct.unpack("!HH",data[off+32:off+36]); proto=data[off+38]
+            flows.append({"src":src,"dst":dst,"src_port":sport,"dst_port":dport,
+              "proto":{6:"TCP",17:"UDP",1:"ICMP"}.get(proto,str(proto)),"bytes":byts,
+              "bytes_out":byts if is_private(src) else 0,"bytes_in":0 if is_private(src) else byts,
+              "packets":pkts,"start":now,"end":now,"host":""})
+            off+=48
+        return flows,templates
+    if len(data)>=16 and struct.unpack("!H",data[:2])[0] in (9,10):
+        ver=struct.unpack("!H",data[:2])[0]; off=20 if ver==9 else 16
+        while off+4<=len(data):
+            set_id,length=struct.unpack("!HH",data[off:off+4])
+            if length<4 or off+length>len(data): break
+            body=data[off+4:off+length]
+            if set_id in (0,2):  # template set
+                p=0
+                while p+4<=len(body):
+                    tid,nf=struct.unpack("!HH",body[p:p+4]); p+=4; fields=[]
+                    for _ in range(nf):
+                        if p+4>len(body): break
+                        fields.append(struct.unpack("!HH",body[p:p+4])); p+=4
+                    templates[tid]=fields
+                    if ver==10 and set_id==2: p+=4  # options scope skip approx
+            elif set_id>=256 and set_id in templates:
+                fields=templates[set_id]; rec_len=sum(l for _,l in fields); p=0
+                while rec_len and p+rec_len<=len(body):
+                    rec={}; q=p
+                    for fid,flen in fields:
+                        rec[fid]=int.from_bytes(body[q:q+flen],"big") if flen<=8 else body[q:q+flen]
+                        q+=flen
+                    def ipof(fid):
+                        v=rec.get(fid,0); return socket.inet_ntoa(v.to_bytes(4,"big")) if isinstance(v,int) and v else ""
+                    src,dst=ipof(8),ipof(12)
+                    byts=int(rec.get(1,0) or 0); pkts=int(rec.get(2,0) or 0)
+                    if src or dst:
+                        flows.append({"src":src,"dst":dst,"src_port":int(rec.get(7,0) or 0),
+                          "dst_port":int(rec.get(11,0) or 0),
+                          "proto":{6:"TCP",17:"UDP",1:"ICMP"}.get(int(rec.get(4,0) or 0),"IP"),
+                          "bytes":byts,"bytes_out":byts if is_private(src) else 0,
+                          "bytes_in":0 if is_private(src) else byts,"packets":pkts,
+                          "start":now,"end":now,"host":""})
+                    p+=rec_len
+            off+=length
+    return flows,templates
+def collect_netflow(duration=15,port=2055,bind="0.0.0.0",sock=None):
+    """Listen for MikroTik Traffic Flow / NetFlow / IPFIX metadata.
+    Point router Traffic Flow target to this PC IP:port. No payload."""
+    duration=max(1,min(int(duration or 15),300)); flows=[]; templates={}; packets=0
+    own=sock is None
+    if own:
+        sock=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+        sock.bind((bind,int(port))); sock.settimeout(1)
+    end=time.time()+duration
+    try:
+        while time.time()<end:
+            try:
+                data,addr=sock.recvfrom(65535); packets+=1
+                f,templates=parse_netflow_packet(data,templates)
+                flows.extend(f)
+            except socket.timeout: continue
+            except Exception: break
+    finally:
+        if own: sock.close()
+    return {"ok":True,"method":f"NetFlow/IPFIX collector udp/{port} (metadata only)",
+      "packets":packets,"flows":flows,"analysis":analyze_flows(flows),
+      "setup":"MikroTik: IP > Traffic Flow > Targets add this PC IP port "+str(port)+" version 9/IPFIX; FortiGate/pfSense flow export same target."}
+# ---- Vendor read-only APIs ----
+def fortigate_deep_audit(ip,username="",password="",token="",fetch=None):
+    sec={"title":f"FortiGate full-access audit {ip}","findings":[],"needs_enabling":[],"checked":[]}
+    if not is_private(ip): sec["findings"].append("Refused: private IPs only."); return sec,[]
+    paths=["/api/v2/monitor/system/status","/api/v2/monitor/system/interface",
+      "/api/v2/cmdb/firewall/policy","/api/v2/monitor/router/ipv4",
+      "/api/v2/monitor/firewall/session","/api/v2/monitor/system/dhcp"]
+    got=0
+    for path in paths:
+        try:
+            d=fetch(f"https://{ip}{path}",username,password,token) if fetch else _http_json(f"https://{ip}{path}",username,password,token=token)
+            rows=_rows(d.get("results") if isinstance(d,dict) else d)
+            sec["findings"].append(f"{path}: {len(rows) if rows else 'ok'} record(s)")
+            got+=1
+        except Exception as e:
+            sec["needs_enabling"].append(f"{path} not readable ({type(e).__name__}); use read-only API admin/token with monitor permissions")
+    if got: sec["checked"].append("FortiGate REST monitor/CMDB read-only")
+    return sec,[]
+def pfsense_deep_audit(ip,username="",password="",token="",fetch=None):
+    sec={"title":f"pfSense full-access audit {ip}","findings":[],"needs_enabling":[],"checked":[]}
+    if not is_private(ip): sec["findings"].append("Refused: private IPs only."); return sec,[]
+    paths=["/api/v1/status/system","/api/v1/firewall/rules","/api/v1/status/interface",
+      "/api/v1/status/dhcp_server/leases","/api/v1/status/arp_table"]
+    got=0
+    for path in paths:
+        try:
+            d=fetch(f"https://{ip}{path}",username,password,token) if fetch else _http_json(f"https://{ip}{path}",username,password,token=token)
+            sec["findings"].append(f"{path}: readable"); got+=1
+        except Exception as e:
+            sec["needs_enabling"].append(f"{path} not readable ({type(e).__name__}); install/enable pfSense REST API package + read-only user, or use SSH")
+    if got: sec["checked"].append("pfSense REST read-only")
+    return sec,[]
+def ubiquiti_deep_audit(ip,username="",password="",fetch=None,opener=None):
+    sec={"title":f"Ubiquiti UniFi full-access audit {ip}","findings":[],"needs_enabling":[],"checked":[]}; flows=[]
+    if not is_private(ip): sec["findings"].append("Refused: private IPs only."); return sec,flows
+    try:
+        if fetch:
+            devices=fetch(f"https://{ip}:8443/api/s/default/stat/device",username,password)
+            clients=fetch(f"https://{ip}:8443/api/s/default/stat/sta",username,password)
+        else:
+            import http.cookiejar
+            jar=http.cookiejar.CookieJar()
+            op=urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar),
+                urllib.request.HTTPSHandler(context=ssl._create_unverified_context()))
+            _http_json(f"https://{ip}:8443/api/login",method="POST",
+                data={"username":username,"password":password},opener=lambda r: op.open(r,timeout=8))
+            devices=_http_json(f"https://{ip}:8443/api/s/default/stat/device",opener=lambda r: op.open(r,timeout=8))
+            clients=_http_json(f"https://{ip}:8443/api/s/default/stat/sta",opener=lambda r: op.open(r,timeout=8))
+        devs=_rows(devices.get("data") if isinstance(devices,dict) else devices)
+        clis=_rows(clients.get("data") if isinstance(clients,dict) else clients)
+        sec["findings"] += [f"UniFi devices: {len(devs)}",f"UniFi clients: {len(clis)}"]
+        sec["checked"].append("UniFi controller read-only device/client stats")
+        now=time.time()
+        for c in clis:
+            cip=c.get("ip") or c.get("fixed_ip") or ""
+            if cip:
+                flows.append({"src":cip,"dst":"","dst_port":443,"proto":"TCP","host":"",
+                  "bytes":_num(c.get("tx_bytes"))+_num(c.get("rx_bytes")),
+                  "bytes_out":_num(c.get("tx_bytes")),"bytes_in":_num(c.get("rx_bytes")),
+                  "packets":0,"start":now-3600,"end":now})
+    except Exception as e:
+        sec["needs_enabling"].append(f"UniFi controller login/API not completed ({type(e).__name__}); use read-only UniFi admin, controller 8443 reachable")
+    return sec,flows
+def endpoint_agentless_audit(ip,username="",password="",open_ports=None,ssh_fn=None):
+    sec={"title":f"Endpoint agentless audit {ip}","findings":[],"needs_enabling":[],"checked":[]}
+    if not is_private(ip): sec["findings"].append("Refused: private IPs only."); return sec
+    ports=sorted(open_ports or [])
+    sec["findings"].append(f"Management surface ports: {', '.join(map(str,ports)) or 'not scanned'}")
+    if 5986 in ports or 5985 in ports:
+        sec["findings"].append("WinRM present ("+("HTTPS 5986 preferred" if 5986 in ports else "HTTP 5985 — move to HTTPS")+") — agentless Windows checks possible with read-only domain/local account")
+        sec["checked"].append("WinRM presence")
+    if 445 in ports: sec["findings"].append("SMB 445 present — verify SMBv1 off, signing required, host firewall blocks workstation-to-workstation")
+    if 3389 in ports: sec["findings"].append("RDP 3389 present — NLA + MFA/VPN only, never internet-exposed")
+    if 22 in ports:
+        sec["checked"].append("SSH presence")
+        if username and password:
+            r=(ssh_fn or ssh_check)(ip,username,password)
+            if r.get("ok"): sec["findings"].extend(r.get("findings",[])); sec["checked"].append("SSH read-only allowlisted commands")
+            else: sec["needs_enabling"].append("SSH deep check: "+str(r.get("error","failed")))
+        else: sec["needs_enabling"].append("Give endpoint SSH/WinRM read-only credentials for OS/EDR/patch deep check")
+    if not ports:
+        sec["needs_enabling"].append("Scan subnet first or give endpoint IP; enable WinRM-HTTPS (Windows) or SSH (Linux) read-only account for agentless audit")
+    return sec
+def deep_access_audit(profile,fetch=None):
+    """profile: consent_owner + targets list. Credentials memory-only,
+    stripped from output. Returns sections + all-device flow analysis."""
+    profile=profile or {}; owner=str(profile.get("consent_owner") or "").strip()
+    if not owner:
+        return {"ok":False,"error":"consent required: network owner name + authorization checkbox",
+                "sections":[],"sources":[],"flow_analysis":analyze_flows([])}
+    sections=[]; flows=[]; sources=[]
+    for t in profile.get("targets",[]) or []:
+        kind=str(t.get("kind") or "mikrotik").lower(); ip=str(t.get("ip") or "")
+        user=str(t.get("username") or ""); pw=str(t.get("password") or ""); token=str(t.get("token") or "")
+        try:
+            if kind=="mikrotik":
+                sec,f,_=mikrotik_deep_audit(ip,user,pw,fetch=fetch,enable_wwwssl=bool(t.get("enable_wwwssl"))); flows+=f; sources.append("MikroTik REST/Torch/conntrack")
+            elif kind=="fortigate":
+                sec,f=fortigate_deep_audit(ip,user,pw,token,fetch=fetch); flows+=f; sources.append("FortiGate REST")
+            elif kind=="pfsense":
+                sec,f=pfsense_deep_audit(ip,user,pw,token,fetch=fetch); flows+=f; sources.append("pfSense REST")
+            elif kind=="ubiquiti":
+                sec,f=ubiquiti_deep_audit(ip,user,pw,fetch=fetch); flows+=f; sources.append("UniFi controller")
+            elif kind in ("endpoint","switch","router","firewall","nas","cctv"):
+                if kind=="endpoint": sec=endpoint_agentless_audit(ip,user,pw,t.get("open_ports"))
+                else:
+                    r=generic_login_check(ip,kind,user,pw,open_ports=t.get("open_ports"))
+                    sec={"title":f"{kind} full-access audit {ip}","findings":r.get("findings",[]),
+                         "needs_enabling":r.get("needs_enabling",[]),"checked":r.get("checked",[])}
+                sources.append(kind+" agentless/read-only")
+            else:
+                sec={"title":f"{kind} {ip}","findings":["Unknown target kind"],"needs_enabling":[],"checked":[]}
+            sections.append(sec)
+        finally:
+            t["password"]=""; t["token"]=""  # drop credential references
+    nf=profile.get("netflow") or {}
+    if nf.get("enabled"):
+        res=collect_netflow(nf.get("duration",15),nf.get("port",2055))
+        flows+=res["flows"]; sources.append(res["method"])
+        sections.append({"title":"NetFlow/IPFIX collector","findings":[res["setup"],f"Packets {res['packets']}, flows {len(res['flows'])}"],
+                         "needs_enabling":[] if res["flows"] else ["No flow packets received — point router Traffic Flow/NetFlow export to this PC IP:"+str(nf.get("port",2055))],
+                         "checked":["UDP NetFlow v5/v9/IPFIX listener"]})
+    return {"ok":True,"consent_owner":owner,"sources":sorted(set(sources)),
+      "sections":sections,"flows":flows,"flow_analysis":analyze_flows(flows),
+      "privacy":"Authorized read-only audit. Credentials memory-only, never stored/logged/reported. Flow metadata only — no payload, message or call content."}
+
+# ---------------- Web UI with live progress ----------------
+JOBS = {}
+PAGE = """<!doctype html><html><head><meta charset=utf-8>
+<title>Local Network Auditor</title>
+<style>body{font-family:system-ui;margin:2rem;max-width:900px}
+.bar{height:22px;background:#eee;border-radius:6px;overflow:hidden}
+.fill{height:100%;width:0;background:#16794c;transition:width .3s}
+table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccc;padding:.4rem}
+input,select,button{padding:.45rem;margin:.2rem} .risk{color:#b00020}</style></head>
+<body><h1>Local Network Auditor v__V__</h1>
+<p>Authorized audit of <b>your own</b> network only. Credentials you type
+are used once in memory for read-only checks — never stored or logged.</p>
+<section style="border:2px solid #0b1f3a;border-radius:12px;padding:1rem;background:#eef6ff">
+<h2>STEP 0 — Full network access (god-level authorized audit)</h2>
+<p>Give read-only admin access once. Used in memory only, never stored/logged. MikroTik Torch + connection tracking + DHCP/ARP/firewall/queue, NetFlow/IPFIX all-device traffic, WhatsApp pattern per device.</p>
+<label><input type=checkbox id=dconsent> I own / am authorized to audit this network</label>
+<label>Owner/company <input id=downer placeholder="owner name"></label>
+<table><tr><th>Device</th><th>IP</th><th>Username</th><th>Password / API token</th></tr>
+<tr><td><select id=dkind><option>mikrotik</option><option>fortigate</option><option>pfsense</option><option>ubiquiti</option><option>switch</option><option>endpoint</option></select></td>
+<td><input id=dip placeholder="192.168.13.1"></td><td><input id=duser placeholder="admin"></td>
+<td><input id=dpass type=password placeholder="memory only"></td></tr></table>
+<label><input type=checkbox id=denable> MikroTik: if www-ssl is off, enable it via API (one confirmed change)</label><br>
+<label><input type=checkbox id=dnf> Also listen NetFlow/IPFIX</label>
+<label>UDP port <input id=dnfport type=number value=2055 size=6></label>
+<label>seconds <input id=dnfdur type=number value=15 size=5></label>
+<p><small>MikroTik Traffic Flow target = this PC IP : port. Without it, REST conntrack still gives all-device flows.</small></p>
+<button onclick=deepaudit()>Grant full access &amp; deep audit</button><div id=deepout></div></section>
+<label>Subnet <input id=cidr value="__CIDR__" size=18></label>
+<button onclick=start()>1. Scan network</button>
+<div class=bar><div class=fill id=fill></div></div><p id=msg></p>
+<div id=dashboard></div><div id=devices></div>
+<h2>Live network view</h2><p>Auto-refresh hints from TCP response + ARP. Not packet capture / not Wireshark.</p>
+<button onclick=live()>Refresh live view</button>
+<label><input type=checkbox id=liveauto onchange=liveTimer()> auto-refresh 10s</label>
+<div id=liveview></div>
+<h2>App usage test</h2><p>WhatsApp / YouTube / Facebook DNS+TCP latency to official endpoints. No usage volume or message content.</p>
+<button onclick=apptest()>Test apps</button><div id=appout></div>
+<h2>Flow metadata collector (Phase 1)</h2>
+<p>Header-only: IP/port/protocol/time/bytes. <b>Payload, message and call content are never stored.</b>
+WhatsApp is reported only as messaging vs call <i>pattern</i> with time/volume.</p>
+<label><input type=checkbox id=consent> Network owner authorized this audit</label>
+<label>Owner name <input id=owner placeholder="owner / company"></label>
+<label>Seconds <input id=flowdur type=number value=15 min=1 max=300 size=5></label>
+<button onclick=flowcollect()>Collect flow metadata</button>
+<button onclick=flowdemo()>Demo flow analysis</button><div id=flowout></div>
+<h2>2. Things that cannot be scanned</h2><div id=quiz></div>
+<button onclick=report()>3. Build report</button><div id=out></div>
+<script>
+let devices=[];
+const CONTROLS=__CONTROLS__;
+document.getElementById('quiz').innerHTML=CONTROLS.map(c=>
+ `<p>${c[1]} <select id=q_${c[0]}><option>no</option><option>partial</option>
+  <option>yes</option><option>na</option></select></p>`).join('');
+async function start(){
+ const r=await fetch('/api/scan',{method:'POST',headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({cidr:document.getElementById('cidr').value})});
+ const {job}=await r.json();
+ const t=setInterval(async()=>{
+  const s=await (await fetch('/api/progress?job='+job)).json();
+  document.getElementById('fill').style.width=s.percent+'%';
+  document.getElementById('msg').textContent=s.percent+'% — '+s.message;
+  if(s.done){clearInterval(t);devices=s.devices||[];show();}
+ },400);
+}
+function show(){
+ document.getElementById('devices').innerHTML='<h2>Devices ('+devices.length+')</h2>'+
+ '<table><tr><th>IP</th><th>Category</th><th>Type</th><th>Ports</th><th>Risks</th><th>Login check (read-only)</th></tr>'+
+ devices.map((d,i)=>`<tr><td>${d.ip}</td><td>${d.category||''}</td><td>${d.type}</td><td>${d.open_ports.join(', ')}</td>
+ <td class=risk>${(d.risks||[]).join('; ')}</td>
+ <td>${d.login_candidate?`<input id=u${i} placeholder=username size=10>
+ <input id=p${i} type=password placeholder=password size=10>
+ <button onclick=login(${i})>Check</button><div id=lr${i}></div>`:'—'}</td></tr>`).join('')+'</table>';
+}
+async function login(i){
+ const d=devices[i];
+ const r=await fetch('/api/login-check',{method:'POST',headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({ip:d.ip,type:d.type,open_ports:d.open_ports,
+   username:document.getElementById('u'+i).value,
+   password:document.getElementById('p'+i).value})});
+ document.getElementById('p'+i).value='';
+ const s=await r.json();
+ let h=(s.findings||[]).join('<br>');
+ if(s.partial)h+='<br><b>Partial audit</b> — REST not reachable, fallback checks above still ran.';
+ if(s.checked&&s.checked.length)h+='<br><b>Checked:</b><br>'+s.checked.join('<br>');
+ if(s.needs_enabling&&s.needs_enabling.length)h+='<br><b>Needs enabling:</b><br>'+s.needs_enabling.join('<br>');
+ document.getElementById('lr'+i).innerHTML=h||('<span class=risk>'+(s.error||'no result')+'</span>');
+}
+let liveInt=null;
+function bars(obj){const m=Math.max(1,...Object.values(obj));return Object.entries(obj).map(([k,v])=>`<div>${k} <span style="display:inline-block;background:#16794c;color:#fff;padding:2px 6px;width:${Math.round(220*v/m)}px">${v}</span></div>`).join('');}
+async function live(){const r=await fetch('/api/live',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({devices})});const s=await r.json();
+ document.getElementById('liveview').innerHTML=`<p><b>${s.online}/${s.total} online</b> gateway ${s.gateway||'-'} · ${s.generated}</p>`+bars(s.by_category)+
+ '<table><tr><th>IP</th><th>Category</th><th>Type</th><th>Online</th><th>Latency ms</th><th>Activity</th></tr>'+
+ s.nodes.map(n=>`<tr><td>${n.ip}</td><td>${n.category}</td><td>${n.type}</td><td>${n.online?'🟢':'🔴'}</td><td>${n.latency_ms??'-'}</td><td>${n.activity_hint}</td></tr>`).join('')+'</table><p>'+s.note+'</p>';
+ document.getElementById('dashboard').innerHTML='<h2>Dashboard</h2>'+bars(s.by_category);}
+function liveTimer(){clearInterval(liveInt);if(document.getElementById('liveauto').checked){live();liveInt=setInterval(live,10000);}}
+async function apptest(){document.getElementById('appout').textContent='Testing…';
+ const s=await (await fetch('/api/app-test',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'})).json();
+ document.getElementById('appout').innerHTML='<table><tr><th>App</th><th>Host</th><th>Reachable</th><th>DNS ms</th><th>TCP ms</th><th>Quality</th></tr>'+
+ s.results.map(r=>`<tr><td>${r.app}</td><td>${r.host}</td><td>${r.reachable?'✅':'❌'}</td><td>${r.dns_ms??'-'}</td><td>${r.tcp_ms??'-'}</td><td>${r.quality}</td></tr>`).join('')+'</table><p>'+s.note+'</p>';window._app=s;}
+function showflow(s){window._flow=s.analysis||s;const a=window._flow;
+ document.getElementById('flowout').innerHTML='<p>'+(s.method||'analysis')+' · flows '+a.flows+'</p>'+bars(Object.fromEntries((a.per_app||[]).map(d=>[d.name,Math.max(1,Math.round(d.mb*10))])))+
+ '<table><tr><th>Device</th><th>MB</th><th>kbps</th></tr>'+(a.per_device||[]).map(d=>`<tr><td>${d.name}</td><td>${d.mb}</td><td>${d.avg_kbps}</td></tr>`).join('')+'</table>'+
+ '<ul>'+(a.whatsapp_sessions||[]).map(x=>'<li>'+x.summary+'</li>').join('')+'</ul>'+
+ '<h3>Anomaly hints</h3><ul>'+((a.anomaly_hints||[]).map(h=>'<li><b>'+h.type+'</b> ['+h.severity+'] '+h.evidence+'</li>').join('')||'<li>None</li>')+'</ul><p>'+a.privacy+'</p>';}
+async function flowcollect(){if(!document.getElementById('consent').checked||!document.getElementById('owner').value){alert('Owner consent + name required');return;}
+ document.getElementById('flowout').textContent='Collecting header metadata…';
+ const s=await (await fetch('/api/flow-collect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({consent_owner:document.getElementById('owner').value,duration:+document.getElementById('flowdur').value})})).json();showflow(s);}
+async function flowdemo(){const s=await (await fetch('/api/flow-demo',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'})).json();showflow(s);}
+async function deepaudit(){
+ if(!document.getElementById('dconsent').checked||!document.getElementById('downer').value){alert('Consent + owner required');return;}
+ document.getElementById('deepout').textContent='Deep audit running (read-only)…';
+ const body={consent_owner:document.getElementById('downer').value,
+  targets:[{kind:document.getElementById('dkind').value,ip:document.getElementById('dip').value,
+   username:document.getElementById('duser').value,password:document.getElementById('dpass').value,enable_wwwssl:document.getElementById('denable').checked}],
+  netflow:{enabled:document.getElementById('dnf').checked,port:+document.getElementById('dnfport').value,duration:+document.getElementById('dnfdur').value}};
+ document.getElementById('dpass').value='';
+ const s=await (await fetch('/api/deep-audit',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json();
+ window._deep=s; window._flow=s.flow_analysis;
+ document.getElementById('deepout').innerHTML=(s.sections||[]).map(sec=>'<h3>'+sec.title+'</h3><ul>'+sec.findings.map(x=>'<li>'+x+'</li>').join('')+'</ul>'+(sec.needs_enabling.length?'<b>Needs enabling:</b><ul>'+sec.needs_enabling.map(x=>'<li>'+x+'</li>').join('')+'</ul>':'')).join('')+
+ '<h3>All-device traffic</h3><table><tr><th>Device</th><th>MB</th><th>kbps</th></tr>'+(s.flow_analysis.per_device||[]).map(d=>`<tr><td>${d.name}</td><td>${d.mb}</td><td>${d.avg_kbps}</td></tr>`).join('')+'</table><ul>'+(s.flow_analysis.whatsapp_sessions||[]).map(x=>'<li>'+x.summary+'</li>').join('')+'</ul><p>'+s.privacy+'</p>';
+}
+async function report(){
+ const answers={};CONTROLS.forEach(c=>answers[c[0]]=document.getElementById('q_'+c[0]).value);
+ const r=await fetch('/api/report',{method:'POST',headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({devices,answers,app_usage:window._app||null,flow_analysis:window._flow||null,deep_access:window._deep||null})});
+ document.getElementById('out').innerHTML=await r.text();
+}
+</script></body></html>"""
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass  # never log requests (may carry credentials)
+    def _send(self, body, ctype="application/json", code=200):
+        data = body.encode() if isinstance(body, str) else body
+        self.send_response(code); self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data))); self.end_headers()
+        self.wfile.write(data)
+    def _json(self):
+        return json.loads(self.rfile.read(int(self.headers.get("Content-Length",0))) or b"{}")
+    def do_GET(self):
+        if self.path == "/":
+            ip = local_ip(); cidr = ip.rsplit(".",1)[0] + ".0/24"
+            page = (PAGE.replace("__V__", VERSION).replace("__CIDR__", cidr)
+                    .replace("__CONTROLS__", json.dumps([[c[0],c[1]] for c in CONTROLS])))
+            self._send(page, "text/html; charset=utf-8")
+        elif self.path.startswith("/api/progress"):
+            job = self.path.split("job=")[-1]
+            self._send(json.dumps(JOBS.get(job, {"percent":0,"message":"unknown job","done":True})))
+        else:
+            self._send('{"error":"not found"}', code=404)
+    def do_POST(self):
+        try:
+            body = self._json()
+            if self.path == "/api/scan":
+                cidr = body.get("cidr","")
+                net = ipaddress.ip_network(cidr, strict=False)
+                if not (net.is_private or net.is_loopback):
+                    return self._send(json.dumps({"error":"private networks only"}), code=400)
+                job = str(int(time.time()*1000))
+                JOBS[job] = {"percent":0,"message":"starting","done":False,"devices":[]}
+                def run():
+                    def prog(done, total, msg):
+                        JOBS[job].update(percent=round(100*done/total), message=msg)
+                    try:
+                        JOBS[job]["devices"] = discover(cidr, progress=prog)
+                        JOBS[job].update(percent=100, message="scan complete", done=True)
+                    except Exception as e:
+                        JOBS[job].update(message=f"error: {e}", done=True)
+                threading.Thread(target=run, daemon=True).start()
+                self._send(json.dumps({"job":job}))
+            elif self.path == "/api/login-check":
+                ip = body.get("ip","")
+                if not is_private(ip):
+                    return self._send(json.dumps({"ok":False,"error":"private IPs only"}), code=400)
+                user, pw = body.get("username",""), body.get("password","")
+                result = generic_login_check(ip, body.get("type",""), user, pw,
+                                             open_ports=body.get("open_ports"))
+                pw = None; body = None  # drop credential references
+                self._send(json.dumps(result))
+            elif self.path == "/api/live":
+                self._send(json.dumps(live_snapshot(body.get("devices",[]))))
+            elif self.path == "/api/app-test":
+                self._send(json.dumps(app_usage_test()))
+            elif self.path == "/api/flow-collect":
+                self._send(json.dumps(collect_flows(body.get("duration",15), body.get("consent_owner",""))))
+            elif self.path == "/api/flow-demo":
+                self._send(json.dumps({"method":"synthetic demo flows","analysis":analyze_flows(demo_flows())}))
+            elif self.path == "/api/deep-audit":
+                result=deep_access_audit(body); body=None
+                self._send(json.dumps(result))
+            elif self.path == "/api/netflow-collect":
+                if not body.get("consent_owner"):
+                    return self._send(json.dumps({"ok":False,"error":"consent required"}),code=400)
+                self._send(json.dumps(collect_netflow(body.get("duration",15),body.get("port",2055))))
+            elif self.path == "/api/report":
+                rep = build_report(body.get("devices",[]), body.get("answers",{}), extra={"app_usage":body.get("app_usage"),"flow_analysis":body.get("flow_analysis"),"deep_access":body.get("deep_access")})
+                if body.get("format") == "pdf":
+                    self._send(report_pdf(rep), "application/pdf")
+                else:
+                    self._send(report_html(rep), "text/html; charset=utf-8")
+            else:
+                self._send('{"error":"not found"}', code=404)
+        except Exception as e:
+            self._send(json.dumps({"error":str(e)}), code=400)
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Local Network Auditor " + VERSION)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for name in ("serve","discover","audit"):
+        p = sub.add_parser(name); p.add_argument("--authorized", action="store_true",
+            help="confirm this is your network / you have written permission")
+        p.add_argument("--cidr", default="")
+        if name == "serve":
+            p.add_argument("--bind", default="127.0.0.1"); p.add_argument("--port", type=int, default=8765)
+        if name == "audit":
+            p.add_argument("--answers", default=""); p.add_argument("--html", default="")
+            p.add_argument("--json", default=""); p.add_argument("--pdf", default="")
+            p.add_argument("--deep-protocols", action="store_true",
+                help="TLS version + SNMP v1/v2c checks on discovered devices")
+            p.add_argument("--license-key", default=""); p.add_argument("--no-app-test", action="store_true", help="skip auto app usage test")
+    pm = sub.add_parser("mikrotik-check", help="partial MikroTik audit, REST optional")
+    pm.add_argument("--authorized", action="store_true")
+    pm.add_argument("--ip", required=True); pm.add_argument("--username", default="")
+    pf = sub.add_parser("flow-collect", help="header-only flow metadata (consent required)")
+    pf.add_argument("--authorized", action="store_true"); pf.add_argument("--consent-owner", required=True)
+    pf.add_argument("--duration", type=int, default=15); pf.add_argument("--json", default="")
+    pfa = sub.add_parser("flow-analyze", help="analyze flows JSON/CSV metadata")
+    pfa.add_argument("file")
+    pdeep = sub.add_parser("deep-audit", help="full-access read-only deep audit (MikroTik/FortiGate/pfSense/UniFi/endpoint)")
+    pdeep.add_argument("--authorized",action="store_true"); pdeep.add_argument("--consent-owner",required=True)
+    pdeep.add_argument("--kind",default="mikrotik"); pdeep.add_argument("--ip",required=True)
+    pdeep.add_argument("--username",default=""); pdeep.add_argument("--netflow-port",type=int,default=0)
+    pdeep.add_argument("--netflow-seconds",type=int,default=15); pdeep.add_argument("--json",default="")
+    pnf = sub.add_parser("netflow-collect", help="NetFlow/IPFIX metadata collector")
+    pnf.add_argument("--authorized",action="store_true"); pnf.add_argument("--consent-owner",required=True)
+    pnf.add_argument("--port",type=int,default=2055); pnf.add_argument("--duration",type=int,default=15)
+    pa = sub.add_parser("app-test", help="WhatsApp/YouTube/Facebook reachability+latency")
+    pd = sub.add_parser("demo"); pd.add_argument("--pdf", default=""); pd.add_argument("--html", default="")
+    a = ap.parse_args(argv)
+    if a.cmd == "flow-analyze":
+        print(json.dumps(analyze_flows(load_flows(a.file)), indent=2)); return 0
+    if a.cmd == "flow-collect":
+        if not a.authorized:
+            print("Refusing: pass --authorized only for networks you own / may assess."); return 2
+        res=collect_flows(a.duration, a.consent_owner)
+        print(json.dumps(res["analysis"], indent=2))
+        if a.json: open(a.json,"w").write(json.dumps(res,indent=2))
+        return 0 if res.get("ok") else 2
+    if a.cmd in ("deep-audit","netflow-collect"):
+        if not a.authorized:
+            print("Refusing: pass --authorized only for networks you own / may assess."); return 2
+        if a.cmd=="netflow-collect":
+            print(json.dumps(collect_netflow(a.duration,a.port),indent=2)); return 0
+        pw=""
+        if a.username:
+            import getpass; pw=getpass.getpass("Device password/token (memory only): ")
+        prof={"consent_owner":a.consent_owner,"targets":[{"kind":a.kind,"ip":a.ip,"username":a.username,"password":pw}],
+              "netflow":{"enabled":bool(a.netflow_port),"port":a.netflow_port or 2055,"duration":a.netflow_seconds}}
+        res=deep_access_audit(prof); pw=""
+        print(json.dumps(res,indent=2))
+        if a.json: open(a.json,"w").write(json.dumps(res,indent=2))
+        return 0 if res.get("ok") else 2
+    if a.cmd == "app-test":
+        print(json.dumps(app_usage_test(), indent=2)); return 0
+    if a.cmd == "demo":
+        rep = build_report([], {}, extra={"flows":demo_flows()})
+        if a.pdf: open(a.pdf,"wb").write(report_pdf(rep)); print("PDF:", a.pdf)
+        if a.html: open(a.html,"w").write(report_html(rep)); print("HTML:", a.html)
+        if not a.pdf and not a.html: print(report_html(rep))
+        return 0
+    if a.cmd == "mikrotik-check":
+        if not a.authorized:
+            print("Refusing: pass --authorized only for networks you own / may assess.")
+            return 2
+        pw = ""
+        if a.username:
+            import getpass; pw = getpass.getpass("Device password (memory only): ")
+        print(json.dumps(mikrotik_fallback_audit(a.ip, a.username, pw), indent=2))
+        return 0
+    if not a.authorized:
+        print("Refusing: pass --authorized only for networks you own / may assess.")
+        return 2
+    cidr = a.cidr or (local_ip().rsplit(".",1)[0] + ".0/24")
+    if a.cmd == "serve":
+        if a.bind not in ("127.0.0.1","localhost"):
+            print("WARNING: binding beyond localhost exposes the login form on your LAN.")
+        print(f"Open http://{a.bind}:{a.port}/  (Ctrl+C to stop)")
+        ThreadingHTTPServer((a.bind, a.port), Handler).serve_forever()
+    elif a.cmd == "discover":
+        devices = discover(cidr, progress=lambda d,t,m: print(f"\r{round(100*d/t)}% {m}", end=""))
+        print("\n" + json.dumps(devices, indent=2))
+    elif a.cmd == "audit":
+        answers = json.load(open(a.answers)) if a.answers else {}
+        devices = discover(cidr, progress=lambda d,t,m: print(f"\r{round(100*d/t)}% {m}", end=""))
+        extra = {"license_key": a.license_key, "skip_app_test": a.no_app_test}
+        if a.deep_protocols:
+            tls_r, snmp_r = deep_protocol_scan(devices)
+            extra.update(tls_results=tls_r, snmp_results=snmp_r)
+        rep = build_report(devices, answers, extra=extra)
+        print(f"\nLateral hop risk {rep['lateral_movement']['risk_score']}/100, "
+              f"worm risk {rep['worm_propagation']['risk_score']}/100, "
+              f"edition {rep['license']['edition']}")
+        print(f"\nScore {rep['score_percent']}% grade {rep['grade']}, "
+              f"{len(devices)} devices, {len(rep['missing_controls'])} missing controls")
+        if a.html: open(a.html,"w").write(report_html(rep))
+        if a.json: open(a.json,"w").write(json.dumps(rep, indent=2))
+        if a.pdf: open(a.pdf,"wb").write(report_pdf(rep)); print("PDF:", a.pdf)
+    return 0
+
+if __name__ == "__main__":
+    sys.exit(main())
